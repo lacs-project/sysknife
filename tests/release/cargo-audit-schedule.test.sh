@@ -55,6 +55,13 @@ security_job = ci_jobs.get("security-audit", {})
 if not isinstance(cargo_job, dict) or not isinstance(security_job, dict):
     sys.exit("FAIL: cargo audit or security-audit job is missing")
 
+# The scheduled audit job must actually run and must not mask failures.
+if cargo_job.get("if") is False:
+    sys.exit("FAIL: cargo-audit job must not be disabled with if: false")
+
+if cargo_job.get("continue-on-error") is True:
+    sys.exit("FAIL: cargo-audit job must not use continue-on-error: true")
+
 steps = cargo_job.get("steps", [])
 security_steps = security_job.get("steps", [])
 
