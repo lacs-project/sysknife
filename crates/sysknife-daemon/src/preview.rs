@@ -166,6 +166,7 @@ fn preview_profile(action_name: &str) -> PreviewProfile {
         | "GetFlatpakAppInfo"
         | "ListToolboxes"
         | "ListServices"
+        | "ListFailedUnits"
         | "GetServiceLogs"
         | "GetServiceStatus"
         | "GetServiceResourceLimits"

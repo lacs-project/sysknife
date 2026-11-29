@@ -74,6 +74,7 @@ Every row is derived from the live code: the command from each action's `ActionS
 | Action | Command | Risk | Distro | Rb | Ro | Description |
 |---|---|---|---|---|---|---|
 | `ListServices` | `systemctl list-units --type=service --all --no-legend --no-pager` | Low | All | – | – | list all systemd units and their active/enabled state — no params |
+| `ListFailedUnits` | `bash -c "out=$(systemctl --failed --no-legend --no-pager --plain) \|\| exit 1; if [ -z \\"$out\\" ]; then echo 'No failed units.'; else printf '%s\\n' \\"$out\\"; fi"` | Low | All | – | – | list failed systemd units of every type (services, timers, mounts, sockets, …) in one call — no params; read-only |
 | `StartService` | `sudo /usr/lib/sysknife/action-steps unit start NetworkManager.service` | Medium | All | – | – | start a systemd service — param: unit\* (e.g. sshd.service) |
 | `StopService` | `sudo /usr/lib/sysknife/action-steps unit stop NetworkManager.service` | Medium | All | – | – | stop a systemd service — param: unit\* |
 | `RestartService` | `sudo /usr/lib/sysknife/action-steps unit restart NetworkManager.service` | Medium | All | – | – | restart a systemd service — param: unit\* |
@@ -400,4 +401,4 @@ Every row is derived from the live code: the command from each action's `ActionS
 
 ---
 
-_193 actions have an `ActionSpec` and are tabled above. The full catalogue (`KNOWN_ACTION_NAMES`) also includes `ListJobHistory`, which the dispatcher handles before the executor, for **194** total._
+_194 actions have an `ActionSpec` and are tabled above. The full catalogue (`KNOWN_ACTION_NAMES`) also includes `ListJobHistory`, which the dispatcher handles before the executor, for **195** total._

@@ -675,6 +675,7 @@ fn allowed_action_params(action_name: &str) -> Option<&'static [&'static str]> {
         | "GetPendingUpdates"
         | "ListPackageRepositories"
         | "ListServices"
+        | "ListFailedUnits"
         | "ListTimers"
         | "ReloadDaemon"
         | "GetDateTime"
@@ -1059,6 +1060,7 @@ pub fn build_action_spec(action_name: &str, params: &Value) -> Result<ActionSpec
 
         // ── Services ─────────────────────────────────────────────────────
         "ListServices" => Ok(services::list_services()),
+        "ListFailedUnits" => Ok(services::list_failed_units()),
         "StartService" => {
             let unit = validated_activatable_unit(require_str(params, "unit")?, "unit")?;
             Ok(services::start_service(&unit))

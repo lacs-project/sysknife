@@ -110,6 +110,8 @@ pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
     // Services — all parameterized ops require unit (systemd unit name, e.g. sshd.service)
     ("ListServices",
      "list all systemd units and their active/enabled state — no params"),
+    ("ListFailedUnits",
+     "list failed systemd units of every type (services, timers, mounts, sockets, …) in one call — no params; read-only"),
     ("ListTimers",
      "list all systemd timer units with next trigger time — no params"),
     ("ReloadDaemon",

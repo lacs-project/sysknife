@@ -4,6 +4,7 @@ use sysknife_types::RiskLevel;
 pub fn specs() -> Vec<ActionSpec> {
     vec![
         list_services(),
+        list_failed_units(),
         start_service("NetworkManager.service"),
         stop_service("NetworkManager.service"),
         restart_service("NetworkManager.service"),
@@ -155,6 +156,32 @@ pub fn list_services() -> ActionSpec {
                 "--no-pager",
             ],
         ),
+        risk_level: RiskLevel::Low,
+        reboot_required: false,
+        rollback_available: false,
+    }
+}
+
+/// List failed systemd units of every type in one call (#683).
+///
+/// Risk: Low. Read-only status query; no system changes.
+///
+/// The fragment runs `systemctl --failed` over all unit types and streams the
+/// lines back as-is. `--failed` exits 0 with no output on a healthy host, so
+/// "empty" is a result, not an error — but only once systemctl itself has
+/// succeeded: capturing the output and propagating a non-zero exit BEFORE the
+/// empty test keeps a dead systemd/bus from being reported as "No failed
+/// units." (A plain `[ -z "$(systemctl …)" ] && echo …` would print that line
+/// in exactly the situation where nothing is known about the host.)
+pub fn list_failed_units() -> ActionSpec {
+    // One line: the doc generator flattens multi-word args into one row and a
+    // literal newline would split the markdown table. `||` after the capture
+    // propagates systemctl's failure BEFORE the empty test, so a dead systemd
+    // is never reported as "No failed units." (#683).
+    let script = "out=$(systemctl --failed --no-legend --no-pager --plain) || exit 1; if [ -z \"$out\" ]; then echo 'No failed units.'; else printf '%s\\n' \"$out\"; fi";
+    ActionSpec {
+        action_name: "ListFailedUnits",
+        mechanism: command_mechanism("bash", ["-c", script]),
         risk_level: RiskLevel::Low,
         reboot_required: false,
         rollback_available: false,
@@ -333,5 +360,107 @@ mod tests {
             ]
         );
         assert_eq!(spec.risk_level, RiskLevel::Medium);
+    }
+
+    // ── ListFailedUnits (#683) ───────────────────────────────────────────
+
+    /// Runs the fragment with a stub `systemctl` first on PATH, the way
+    /// `run_pending_reboot_script` (actions/reboot.rs) drives CheckPendingReboot.
+    /// Returns (exit code, stdout). The tempdir must outlive the command, so
+    /// it is returned; callers drop it.
+    fn run_failed_units_script(stub_body: &str) -> (i32, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let stub_path = dir.path().join("systemctl");
+        std::fs::write(&stub_path, stub_body).unwrap();
+        std::fs::set_permissions(
+            &stub_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+
+        let spec = list_failed_units();
+        let (program, args) = args_of(&spec);
+        assert_eq!(program, "bash");
+        assert_eq!(args.first().map(String::as_str), Some("-c"));
+        let script = args[1].clone();
+
+        // Minimal PATH: the tempdir stub, then coreutils for printf/echo.
+        let out = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .output()
+            .expect("bash");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            dir,
+        )
+    }
+
+    const STUB_OK: &str = "#!/bin/sh\nexit 0\n";
+
+    #[test]
+    fn list_failed_units_prints_every_unit_type() {
+        // A failed .service, .mount and .timer — all three must come back.
+        let stub = "#!/bin/sh\ncat <<'EOF'\nnginx.service                loaded failed failed A web server\nmnt-data.mount               loaded failed failed /mnt/data\nbackup.timer                 loaded failed failed Nightly backup\nEOF\nexit 0\n";
+        let (code, stdout, _dir) = run_failed_units_script(stub);
+        assert_eq!(code, 0, "stdout={stdout:?}");
+        assert!(stdout.contains("nginx.service"), "stdout={stdout:?}");
+        assert!(stdout.contains("mnt-data.mount"), "stdout={stdout:?}");
+        assert!(stdout.contains("backup.timer"), "stdout={stdout:?}");
+    }
+
+    #[test]
+    fn list_failed_units_empty_output_is_not_an_error() {
+        let (code, stdout, _dir) = run_failed_units_script(STUB_OK);
+        assert_eq!(code, 0, "stdout={stdout:?}");
+        assert_eq!(stdout.trim(), "No failed units.", "stdout={stdout:?}");
+    }
+
+    #[test]
+    fn list_failed_units_systemctl_failure_is_not_reported_as_empty() {
+        // systemctl itself dies (no systemd/bus): the action must fail, NOT
+        // print `No failed units.` — the trap the fragment exists to avoid.
+        let stub = "#!/bin/sh\nexit 1\n";
+        let (code, stdout, _dir) = run_failed_units_script(stub);
+        assert_ne!(
+            code, 0,
+            "systemctl failure must propagate; stdout={stdout:?}"
+        );
+        assert!(
+            !stdout.contains("No failed units."),
+            "a dead systemctl must not read as a healthy host: stdout={stdout:?}"
+        );
+    }
+
+    #[test]
+    fn list_failed_units_runs_over_every_type_not_just_services() {
+        let (_, args) = args_of(&list_failed_units());
+        let script = args.join(" ");
+        assert!(script.contains("--failed"), "missing --failed: {script}");
+        assert!(
+            !script.contains("--type"),
+            "must not filter to one unit type: {script}"
+        );
+    }
+
+    #[test]
+    fn list_failed_units_is_low_risk_cross_distro() {
+        let spec = list_failed_units();
+        assert_eq!(spec.risk_level, RiskLevel::Low);
+        assert!(!spec.reboot_required);
+        assert!(!spec.rollback_available);
+        // Not in any family fence (crates/sysknife-core/src/action_family.rs):
+        // the same name must stay absent from UBUNTU_ONLY/DEBIAN_ONLY lists.
+        for fence in [
+            sysknife_core::action_family::UBUNTU_ONLY_ACTIONS,
+            sysknife_core::action_family::DEBIAN_ONLY_ACTIONS,
+            sysknife_core::action_family::FEDORA_ONLY_ACTIONS,
+        ] {
+            assert!(
+                !fence.contains(&"ListFailedUnits"),
+                "must be cross-distro, not fenced"
+            );
+        }
     }
 }
