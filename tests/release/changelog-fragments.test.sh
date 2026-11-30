@@ -180,6 +180,97 @@ case_check_counts_a_production_file_renamed_out_of_the_tree() {
     expect_out 'crates/sysknife-x/src/lib.rs'
 }
 
+# The release bump writes the new version into packages/setup/package.json, and
+# that file sits under packages/. On 2026-11-30 the check refused the release
+# pull request for v0.31.0 because of that one line, and every later release
+# would have hit it. A manifest whose only change is its "version" line is not a
+# change a user can see; any other change to the manifest still is.
+make_manifest_fixture() {
+    make_check_fixture "$1"
+    g checkout -q main
+    printf '{\n  "name": "sysknife-setup",\n  "version": "0.30.5",\n  "bin": "index.js",\n  "dependencies": {\n    "left": "1.0.0"\n  }\n}\n' \
+        >"$fx/packages/setup/package.json"
+    g add -A
+    g commit -q -m "add the package manifest"
+    g checkout -q pr
+    g reset -q --hard main
+}
+
+bump_manifest_version() {
+    sed -i 's/"version": "0.30.5"/"version": "0.31.0"/' "$fx/packages/setup/package.json"
+    grep -Fq '"version": "0.31.0"' "$fx/packages/setup/package.json" || fail "the version bump did not apply"
+}
+
+case_check_passes_a_version_only_bump_of_a_package_manifest() {
+    make_manifest_fixture "$scratch/c-manifest-version"
+    bump_manifest_version
+    commit "release: v0.31.0"
+    run_check main pr
+    expect_rc 0
+    expect_out 'touches no production path'
+}
+
+case_check_counts_a_manifest_change_beyond_its_version() {
+    make_manifest_fixture "$scratch/c-manifest-bin"
+    bump_manifest_version
+    sed -i 's/"bin": "index.js"/"bin": "cli.js"/' "$fx/packages/setup/package.json"
+    commit "fix: point the bin at another file"
+    run_check main pr
+    expect_rc 1
+    expect_out 'packages/setup/package.json'
+}
+
+case_check_counts_a_manifest_dependency_change() {
+    make_manifest_fixture "$scratch/c-manifest-dependency"
+    sed -i 's/"left": "1.0.0"/"left": "2.0.0"/' "$fx/packages/setup/package.json"
+    commit "chore: bump a dependency"
+    run_check main pr
+    expect_rc 1
+    expect_out 'packages/setup/package.json'
+}
+
+case_check_counts_a_version_bump_beside_another_package_file() {
+    make_manifest_fixture "$scratch/c-manifest-beside"
+    bump_manifest_version
+    change packages/setup/index.js
+    commit "fix: change the wizard and bump the version"
+    run_check main pr
+    expect_rc 1
+    expect_out 'packages/setup/index.js'
+    ! grep -Fq 'packages/setup/package.json' <<<"$out" || fail "the version-only manifest is listed as a production change: $out"
+}
+
+case_check_counts_a_manifest_whose_diff_shows_no_line() {
+    make_manifest_fixture "$scratch/c-manifest-mode"
+    chmod +x "$fx/packages/setup/package.json"
+    commit "chore: change the file mode"
+    grep -Fq 'mode change' < <(git -C "$fx" diff --summary main pr -- packages/setup/package.json) \
+        || fail "the fixture did not change the mode of the manifest"
+    [ -z "$(git -C "$fx" diff -U0 main pr -- packages/setup/package.json | grep -E '^[-+][^-+]' || true)" ] \
+        || fail "the fixture changed a line of the manifest, so it does not exercise the empty-diff path"
+    run_check main pr
+    expect_rc 1
+    expect_out 'packages/setup/package.json'
+}
+
+case_check_counts_a_manifest_that_is_deleted() {
+    make_manifest_fixture "$scratch/c-manifest-deleted"
+    g rm -q packages/setup/package.json
+    commit "refactor: remove the package"
+    run_check main pr
+    expect_rc 1
+    expect_out 'packages/setup/package.json'
+}
+
+case_check_counts_a_manifest_that_is_new() {
+    make_check_fixture "$scratch/c-manifest-new"
+    printf '{\n  "version": "0.31.0"\n}\n' >"$fx/packages/setup/package.json"
+    commit "feat: add a manifest"
+    run_check main pr
+    expect_rc 1
+    expect_out 'packages/setup/package.json'
+}
+
 # ---------------------------------------------------------------------------
 # The check: what counts as an added fragment
 # ---------------------------------------------------------------------------

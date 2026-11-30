@@ -18,6 +18,9 @@
 #   packages/        everything under it
 #   packaging/       everything under it
 #
+# One exception inside packages/: a packages/*/package.json whose only change is
+# its "version" line is the release bump, and it is not production.
+#
 # Tests, docs, scripts, workflows and Cargo manifests are not production, so a
 # change that stays outside the list needs no fragment. The list is the
 # `production` array below: change it there and in changelog.d/README.md.
@@ -130,10 +133,32 @@ if [ "${#touched[@]}" -eq 0 ]; then
     exit 0
 fi
 
+# A package manifest whose only change is its "version" line is the release
+# bump, which a user cannot see and which cannot carry a fragment: the bump
+# writes the version, and the fragments are already folded into CHANGELOG.md.
+manifest_pattern='^packages/[^/]+/package\.json$'
+
+# version_line_only PATH: true when the diff of PATH changes nothing but a
+# "version" line. A manifest that is new or deleted has other lines, so it counts,
+# and so does a change of file mode: its diff has no line at all, the here-string
+# below hands grep one empty line, and an empty line is not a version line.
+version_line_only() {
+    local patch changed
+    if ! patch="$(git diff -U0 --no-renames "$base_sha...$head_sha" -- "$1")"; then
+        printf 'changelog-fragment: git diff %s failed on %s; nothing was checked\n' "$range" "$1" >&2
+        exit 2
+    fi
+    changed="$(grep -E '^[-+]' <<<"$patch" | grep -vE '^(\+\+\+|---) ' || true)"
+    ! grep -qvE '^[-+][[:space:]]*"version":[[:space:]]*"[^"]*",?$' <<<"$changed"
+}
+
 production_touched=()
 for path in "${touched[@]}"; do
     for pattern in "${production[@]}"; do
         if [[ $path =~ $pattern ]]; then
+            if [[ $path =~ $manifest_pattern ]] && version_line_only "$path"; then
+                break
+            fi
             production_touched+=("$path")
             break
         fi
