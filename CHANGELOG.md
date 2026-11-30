@@ -22,6 +22,56 @@ Releases before `0.2.5` predate the public launch; their notes live in the
   updates?" to it, and story 155 pins the plan to one low-risk step with no parameters
   and neither `AptUpgrade` nor `ProDetach`. Issue #679.
 
+### Fixed
+
+- **A `remember` or `forget` call in the same turn as `propose_plan` is no longer
+  dropped.** ([#744](https://github.com/lacs-project/sysknife/pull/744)) The planner
+  returned as soon as `propose_plan` parsed, so a model that sent a plan and a
+  `remember` call in one turn produced a correct-looking plan and never queued the
+  preference. The planner now holds the valid plan, queues the `remember` and `forget`
+  calls that follow it, and returns the plan with those changes after the loop. The CLI
+  still writes `prefs.md` only after the operator confirms. Any other call that follows
+  the plan stays ignored, so a `refuse` after a valid plan does not replace it (closes
+  [#673](https://github.com/lacs-project/sysknife/issues/673)). Thanks to
+  [@dannyward630](https://github.com/dannyward630).
+- **`--json` output stays one JSON object per line while a step runs.**
+  ([#771](https://github.com/lacs-project/sysknife/pull/771)) The execute callback handed
+  the daemon's progress frames to the logger as bare text, so lines such as
+  `Executing GetMemoryInfo...` landed between the preview and the result and broke any
+  consumer that parses every line. Each frame is now `{"event":"progress","line":"..."}`.
+  The human renderer is unchanged, and the `--json` row and the schema block in
+  `docs/cli.md` list the new event (closes
+  [#664](https://github.com/lacs-project/sysknife/issues/664)). Thanks to
+  [@yuee3](https://github.com/yuee3).
+- **The setup wizard probes the daemon socket without `nc`.**
+  ([#772](https://github.com/lacs-project/sysknife/pull/772)) The wizard ran `nc -zU` to
+  learn whether a daemon was listening, so on a host without netcat it printed
+  `Daemon socket not reachable` for a daemon that was running, and a run that skipped the
+  daemon install because one already existed ended on `Setup incomplete` with exit code 3.
+  The probe is now a short Node subprocess that opens the socket with the built-in `net`
+  module and sends no data. It keeps the 2 s limit and the skip for `vsock://` and
+  non-local paths (closes [#755](https://github.com/lacs-project/sysknife/issues/755)).
+  Thanks to [@CreedTech](https://github.com/CreedTech).
+- **A truncated OpenAI tool call is no longer parsed as JSON.**
+  ([#777](https://github.com/lacs-project/sysknife/pull/777)) When OpenAI stopped with
+  `finish_reason=length`, the adapter still decoded the function-call arguments. The cut-off
+  JSON became a retryable parse error, and the planner sent the same request again, which
+  truncates the same way. The adapter now checks `length` first, returns
+  `StopReason::MaxTokens` with any partial text, and drops the incomplete tool calls, so the
+  planner ends with `planner ended without proposing a plan`. `docs/cli.md` tells the user
+  to split a large intent into smaller requests. The Rig adapter exposes no finish reason
+  and is unchanged (closes [#675](https://github.com/lacs-project/sysknife/issues/675)).
+  Thanks to [@dannyward630](https://github.com/dannyward630).
+- **`--dry-run` reports a refused plan with the exit code the real run returns.**
+  ([#782](https://github.com/lacs-project/sysknife/pull/782)) A dry run printed the plan and
+  returned 0 before it reached the `--max-risk` ceiling and the distro check, so a
+  pre-flight such as `--dry-run --json --max-risk low` accepted plans the real run refuses.
+  A dry run now prints the plan, then applies both checks and exits `1` for a step above
+  `--max-risk` and `4` for a step the host's distro cannot run. It still executes nothing
+  and prompts nobody, and a dry run with no ceiling still exits 0. `docs/cli.md` states the
+  exit codes (closes [#561](https://github.com/lacs-project/sysknife/issues/561)). Thanks to
+  [@yuee3](https://github.com/yuee3).
+
 ## [0.30.5] — 2026-11-25
 
 ### Changed
