@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A merge queue builds each queued pull request on a temporary branch and
+  # fires this event there. The required contexts below are reported by this
+  # file, so without the trigger a queue entry would wait for them forever.
+  # tests/release/ci-merge-group.test.sh pins what a queue run needs.
+  merge_group:
 
 permissions:
   contents: read
@@ -83,6 +88,9 @@ jobs:
 
       - name: Test changelog fragments
         run: bash tests/release/changelog-fragments.test.sh
+
+      - name: Test the merge queue trigger
+        run: bash tests/release/ci-merge-group.test.sh
 
       - name: Check the pull request adds a changelog fragment
         # Pull requests only: a push to main has no base to diff against, and
