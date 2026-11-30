@@ -1,6 +1,6 @@
 [package]
 name = "sysknife-proto"
-version = "0.30.5"
+version = "0.31.0"
 edition = "2021"
 build = "build.rs"
 license.workspace = true
