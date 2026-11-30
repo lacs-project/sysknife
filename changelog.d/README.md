@@ -61,7 +61,10 @@ rename, and a deleted file counts. The production paths are:
 | `packaging/**` | `packaging/sysknife-daemon.service` |
 
 Tests, docs, scripts, workflows and Cargo manifests are outside the list, so a
-change that stays outside it needs no fragment. The list lives in the
+change that stays outside it needs no fragment. One exception sits inside the list: a
+`packages/*/package.json` whose only change is its `version` line is the release
+bump and needs none. Any other change to that file, a new `bin` or a dependency,
+still needs one. The list lives in the
 `production` array in `scripts/check_changelog_fragment.sh`. Change it there
 and in this table.
 
