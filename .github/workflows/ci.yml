@@ -22,6 +22,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # The whole history, so the changelog fragment check can diff the
+          # pull request against its merge base.
+          fetch-depth: 0
 
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
@@ -76,6 +80,18 @@ jobs:
 
       - name: Test generated release version consistency
         run: bash tests/release/release-version-check.test.sh
+
+      - name: Test changelog fragments
+        run: bash tests/release/changelog-fragments.test.sh
+
+      - name: Check the pull request adds a changelog fragment
+        # Pull requests only: a push to main has no base to diff against, and
+        # the merge_group trigger that sysknife#875 adds has none either.
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/check_changelog_fragment.sh "$BASE_SHA" "$HEAD_SHA"
 
       - name: Check the release waits for crates.io to index each crate
         run: bash tests/release/crates-index-poll.test.sh

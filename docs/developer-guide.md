@@ -152,6 +152,23 @@ bash scripts/check_dco.sh FETCH_HEAD HEAD
 If it fails, `git rebase --signoff FETCH_HEAD` adds the trailer to each of
 your commits; push the result with `git push --force-with-lease`.
 
+### The changelog fragment
+
+`docs-and-hygiene` also asks a pull request that changes production code
+(`crates/*/src/`, `apps/*/src/`, `packages/` or `packaging/`) to add a
+`changelog.d/<slug>.md` fragment. It runs on pull requests only. Check a branch
+before you push it, with the same two lines as for the DCO check:
+
+```sh
+git fetch https://github.com/lacs-project/sysknife.git main
+bash scripts/check_changelog_fragment.sh FETCH_HEAD HEAD
+```
+
+It exits 0 when nothing is owed, 1 when it refuses and prints the template, and 2
+when it could not read the range. `scripts/ci-local.sh` runs it against
+`origin/main`, or against `SYSKNIFE_BASE_REF` when that is set.
+`tests/release/changelog-fragments.test.sh` covers the check and the release fold.
+
 ### The live Postgres contract
 
 `postgres-contract` is the only required check that needs a server, and it is

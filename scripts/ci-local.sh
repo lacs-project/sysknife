@@ -44,6 +44,10 @@ are caught before pushing (and before spending GitHub Actions minutes).
 Groups (default, full run): rust, frontend, hygiene, security,
 postgres-contract (required in CI; a local skip leaves validation incomplete).
 
+Environment:
+  SYSKNIFE_BASE_REF  the ref the changelog fragment check diffs HEAD against
+                     (default origin/main)
+
 For a full Docker-based replay of the exact GitHub Actions workflow (all
 jobs, exact runner image), see https://github.com/nektos/act instead.
 EOF
@@ -338,6 +342,11 @@ run_hygiene_group() {
     run_step 'hygiene: check_repo_completeness.sh' bash "$repo_root/scripts/check_repo_completeness.sh"
     run_step 'hygiene: check_test_reachability.sh' bash "$repo_root/scripts/check_test_reachability.sh"
     run_step 'hygiene: check_release_versions.sh' bash "$repo_root/scripts/check_release_versions.sh"
+    # The pull-request-only check in CI, against the ref a pull request would
+    # target. It exits 2 and fails here when that ref does not resolve.
+    local base_ref="${SYSKNIFE_BASE_REF:-origin/main}"
+    run_step "hygiene: check_changelog_fragment.sh (${base_ref}...HEAD)" \
+        bash "$repo_root/scripts/check_changelog_fragment.sh" "$base_ref" HEAD
     run_step 'hygiene: verify-action-pins.sh' bash "$repo_root/scripts/verify-action-pins.sh" "$repo_root"
     run_step 'hygiene: npm test --prefix packages/setup' npm test --prefix "$repo_root/packages/setup"
     run_shell_tests

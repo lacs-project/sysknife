@@ -12,6 +12,10 @@ Subcommands:
   values          every declared version value, one per line
   sites           every file the registry accounts for, one per line
   bump <version>  write <version> everywhere, refusing on anything unexpected
+  fragment        read one changelog fragment on stdin; exit 0 when valid, 3 when not
+
+`bump` also folds changelog.d/*.md into the new release section; see
+changelog.d/README.md for the format.
 """
 from __future__ import annotations
 
@@ -33,6 +37,173 @@ CONFIG = ROOT / "release-versions.json"
 def die(msg: str) -> "NoReturn":  # noqa: F821
     print(f"release_versions: {msg}", file=sys.stderr)
     raise SystemExit(1)
+
+
+FRAGMENT_DIR = "changelog.d"
+# House order of the sections in a release, and the only names a fragment may use.
+FRAGMENT_SECTIONS = ("Added", "Changed", "Fixed", "Security")
+FRAGMENT_REFUSED = 3
+PULL_URL = "https://github.com/lacs-project/sysknife/pull/{number}"
+PULL_LINK = re.compile(r"/pull/([0-9]+)")
+PULL_SUBJECTS = (
+    # A squash merge. A backfill commit can name two, and the last one merged it.
+    re.compile(r"\(#([0-9]+)\)\s*$"),
+    # A merge commit.
+    re.compile(r"^Merge pull request #([0-9]+)\b"),
+)
+
+
+class FragmentError(Exception):
+    """A changelog fragment that a release cannot fold."""
+
+
+def parse_fragment(text: str) -> tuple[str, str | None]:
+    """Split one changelog fragment into (section, entry).
+
+    The first line names the section. The rest is the entry, shaped like the
+    entries in CHANGELOG.md, with `{pr}` where the pull request link goes. A body
+    of `none: <reason>` means the pull request needs no entry, and returns None.
+    """
+    if not text.strip():
+        raise FragmentError("the file is empty")
+    lines = text.splitlines()
+    first = lines[0].rstrip()
+    if first not in FRAGMENT_SECTIONS:
+        raise FragmentError(f"the first line is {first!r}; it must be exactly one of "
+                            + ", ".join(FRAGMENT_SECTIONS))
+    body = "\n".join(lines[1:]).strip()
+    if not body:
+        raise FragmentError("the body is empty")
+    if body.startswith("none:"):
+        if not body[len("none:"):].strip():
+            raise FragmentError("`none:` needs a reason after the colon")
+        return first, None
+    if any(re.match(r"#{1,6}\s", line) for line in body.splitlines()):
+        raise FragmentError("a heading inside the entry would split the release section")
+    if "{pr}" not in body and not PULL_LINK.search(body):
+        raise FragmentError("the entry names no pull request; write ({pr}) where "
+                            "the link to it goes")
+    return first, body
+
+
+def pull_request_number(rel: str) -> int:
+    """The pull request that added `rel`, from the subject of the commit that added it.
+
+    `--first-parent` makes a merge commit stand for the branch it merged: the
+    branch's own commit carries no pull request number, and the merge commit does.
+    """
+    result = subprocess.run(
+        ["git", "log", "--first-parent", "--diff-filter=A", "--format=%h %s", "--", rel],
+        cwd=ROOT, capture_output=True, text=True)
+    if result.returncode:
+        die(f"{rel}: git log failed: {result.stderr.strip()}")
+    added = result.stdout.splitlines()
+    if not added:
+        die(f"{rel}: no commit adds this fragment, so its pull request is unknown")
+    sha, _, subject = added[0].partition(" ")
+    for pattern in PULL_SUBJECTS:
+        found = pattern.search(subject)
+        if found:
+            return int(found.group(1))
+    die(f"{rel}: commit {sha} \"{subject}\" neither ends in (#N) nor is a "
+        "\"Merge pull request #N\" commit, so its pull request is unknown; "
+        "write the link into the entry in place of {pr}")
+
+
+def refuse_untracked_fragments() -> None:
+    """The staged copy holds tracked files only, so an untracked fragment would be left out."""
+    result = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", FRAGMENT_DIR],
+        cwd=ROOT, capture_output=True)
+    if result.returncode:
+        die(f"git ls-files failed while looking for untracked fragments: "
+            f"{os.fsdecode(result.stderr).strip()}")
+    names = [os.fsdecode(raw) for raw in result.stdout.split(b"\0") if raw]
+    names = [n for n in names if n.endswith(".md") and n != f"{FRAGMENT_DIR}/README.md"]
+    if names:
+        die(f"{', '.join(names)}: not committed, so the bump would leave "
+            "the entry out of the release notes; commit it or remove it")
+
+
+def fold_into_unreleased(text: str, head: str, grouped: dict[str, list[str]]) -> str:
+    """Append each section's entries to the matching `### ` block under `head`.
+
+    A section that has no block yet gets one, in FRAGMENT_SECTIONS order.
+    """
+    if text.count(head) != 1:
+        die(f"CHANGELOG: expected exactly one {head!r}")
+    start = text.index(head) + len(head)
+    following = re.search(r"^## \[", text[start:], re.M)
+    end = start + following.start() if following else len(text)
+
+    def rank(heading: str) -> int:
+        name = heading[len("### "):].strip()
+        return FRAGMENT_SECTIONS.index(name) if name in FRAGMENT_SECTIONS else len(FRAGMENT_SECTIONS)
+
+    parts = re.split(r"^(### .*)$", text[start:end], flags=re.M)
+    preamble = parts[0].rstrip("\n") + "\n\n"
+    blocks = [[parts[i], parts[i + 1]] for i in range(1, len(parts), 2)]
+    for name in FRAGMENT_SECTIONS:
+        entries = grouped[name]
+        if not entries:
+            continue
+        heading = f"### {name}"
+        added = "\n".join(entries)
+        for block in blocks:
+            if block[0].rstrip() == heading:
+                block[1] = block[1].rstrip() + "\n" + added + "\n\n"
+                break
+        else:
+            later = [i for i, block in enumerate(blocks) if rank(block[0]) > rank(heading)]
+            blocks.insert(later[0] if later else len(blocks), [heading, "\n\n" + added + "\n\n"])
+    return text[:start] + preamble + "".join(h + b for h, b in blocks) + text[end:]
+
+
+def fragment_files(root: Path) -> list[Path]:
+    """Every changelog fragment under `root`; README.md describes the format and is not one."""
+    directory = root / FRAGMENT_DIR
+    if not directory.is_dir():
+        return []
+    return sorted(path for path in directory.glob("*.md") if path.name != "README.md")
+
+
+def fold_fragments(cfg: dict, pr_of) -> None:
+    """Fold changelog.d/*.md into [Unreleased] of the tree at ROOT, then delete them.
+
+    Entries are grouped by section and ordered by pull request number. A
+    `none:` fragment is deleted and writes nothing.
+    """
+    files = fragment_files(ROOT)
+    entries = []
+    skipped = 0
+    for path in files:
+        rel = f"{FRAGMENT_DIR}/{path.name}"
+        try:
+            section, entry = parse_fragment(path.read_text(encoding="utf-8"))
+        except FragmentError as error:
+            die(f"{rel}: {error}")
+        if entry is None:
+            skipped += 1
+            continue
+        if "{pr}" in entry:
+            number = pr_of(rel)
+            entry = entry.replace("{pr}", f"[#{number}]({PULL_URL.format(number=number)})")
+        else:
+            number = int(PULL_LINK.search(entry).group(1))
+        entries.append((number, rel, section, entry))
+    if entries:
+        entries.sort(key=lambda e: (e[0], e[1]))
+        grouped = {name: [e[3] for e in entries if e[2] == name] for name in FRAGMENT_SECTIONS}
+        changelog = ROOT / cfg["changelog"]
+        changelog.write_text(
+            fold_into_unreleased(changelog.read_text(encoding="utf-8"),
+                                 cfg["unreleased_heading"], grouped),
+            encoding="utf-8")
+    for path in files:
+        path.unlink()
+    if files:
+        print(f"  {FRAGMENT_DIR}: folded {len(entries)} fragment(s) into "
+              f"{cfg['unreleased_heading'].lstrip('# ')}, {skipped} with no entry (none:)")
 
 
 def load_config() -> dict:
@@ -263,13 +434,19 @@ def copy_tracked_files(destination: Path) -> None:
 
 
 def install_staged_files(cfg: dict, staged_root: Path, temp_root: Path) -> None:
+    """Replace the release files with their staged copies, and delete the fragments the bump folded."""
     files = release_files(cfg)
+    # A fragment the staged tree no longer has is one the fold consumed.
+    folded = [f"{FRAGMENT_DIR}/{path.name}" for path in fragment_files(ROOT)
+              if not (staged_root / FRAGMENT_DIR / path.name).exists()]
     backups = temp_root / "originals"
     for rel in files:
-        source = staged_root / rel
+        if not (staged_root / rel).is_file():
+            die(f"{rel}: staged release file is missing")
+    for rel in files + folded:
         destination = ROOT / rel
-        if not source.is_file() or not destination.is_file():
-            die(f"{rel}: staged release file or destination is missing")
+        if not destination.is_file():
+            die(f"{rel}: release file or fragment is missing")
         backup = backups / rel
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(destination, backup)
@@ -279,9 +456,11 @@ def install_staged_files(cfg: dict, staged_root: Path, temp_root: Path) -> None:
         for rel in files:
             os.replace(staged_root / rel, ROOT / rel)
             replaced.append(rel)
+        for rel in folded:
+            (ROOT / rel).unlink()
     except OSError as error:
         restore_errors = []
-        for rel in reversed(replaced):
+        for rel in reversed(replaced + folded):
             try:
                 os.replace(backups / rel, ROOT / rel)
             except OSError as restore_error:
@@ -302,6 +481,7 @@ def cmd_bump(cfg: dict, target: str, when: str | None) -> None:
         print(f"already at {target}; nothing to write")
         return
 
+    refuse_untracked_fragments()
     try:
         with tempfile.TemporaryDirectory(prefix=".release-version-bump-", dir=ROOT.parent) as temp:
             temp_root = Path(temp)
@@ -310,17 +490,21 @@ def cmd_bump(cfg: dict, target: str, when: str | None) -> None:
             copy_tracked_files(staged_root)
             staged = runpy.run_path(str(staged_root / "scripts" / "release_versions.py"))
             staged_cfg = staged["load_config"]()
-            staged["cmd_bump_in_place"](staged_cfg, target, when)
+            # The staged copy has no .git, so the pull request numbers are read
+            # from this tree's history and handed in.
+            staged["cmd_bump_in_place"](staged_cfg, target, when, pull_request_number)
             install_staged_files(cfg, staged_root, temp_root)
     except (OSError, shutil.Error) as error:
         die(f"could not prepare staged release version files: {error}")
 
 
-def cmd_bump_in_place(cfg: dict, target: str, when: str | None) -> None:
+def cmd_bump_in_place(cfg: dict, target: str, when: str | None, pr_of) -> None:
     current = package_version(cfg, cfg["cargo_manifests"][0])
     print(f"{current} -> {target}")
     prefix = cfg["internal_dep_prefix"]
     written = 0
+    # First, so that a failure in any later step is a failure after the fold.
+    fold_fragments(cfg, pr_of)
 
     for rel in cfg["cargo_manifests"]:
         p = ROOT / rel
@@ -414,10 +598,21 @@ def cmd_bump_in_place(cfg: dict, target: str, when: str | None) -> None:
     print(f"{written} version field(s) written")
 
 
+def cmd_fragment() -> None:
+    try:
+        parse_fragment(sys.stdin.buffer.read().decode("utf-8"))
+    except FragmentError as error:
+        print(error, file=sys.stderr)
+        raise SystemExit(FRAGMENT_REFUSED)
+
+
 def main() -> None:
     argv = sys.argv[1:]
     if not argv:
         die("need a subcommand: values, sites, or bump <version>")
+    if argv[0] == "fragment":
+        cmd_fragment()
+        return
     cfg = load_config()
     cmd = argv[0]
     if cmd == "values":

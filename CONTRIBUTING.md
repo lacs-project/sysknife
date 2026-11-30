@@ -311,6 +311,8 @@ Bodies should explain *why*. The diff already says what.
 - One PR per logical change. Big multi-concern PRs get split.
 - Add or update tests for any behaviour change.
 - Update docs alongside the code, not in a follow-up.
+- Add a changelog fragment, `changelog.d/<slug>.md`, when you change production
+  code. The `docs-and-hygiene` check refuses a pull request without one.
 - Title in Conventional Commits style (`fix(cli): …`, `docs: …`). No CI check
   enforces it; the squash merge uses the title as the commit subject.
 - Sign off every commit with `git commit -s`. The `Signed-off-by:` trailer
@@ -330,6 +332,29 @@ tracker, and each is cheap:
 - Report only what you ran. If you filtered a test run by name, say which names.
   A validation list shorter than the diff describes coverage that does not exist,
   and the test it skipped is usually the one that fails.
+
+**Your changelog entry.** A change to production code (`crates/*/src/`,
+`apps/*/src/`, `packages/` or `packaging/`) adds one file under `changelog.d/`.
+The first line names the section, one of `Added`, `Changed`, `Fixed` or
+`Security`. The rest is the entry as it will read in `CHANGELOG.md`, with `({pr})`
+where the link to your pull request goes. You do not know the number yet, so the
+release bump fills it in. For example, `changelog.d/dry-run-exit-code.md`:
+
+```
+Fixed
+
+- **`--dry-run` reports a refused plan with the exit code the real run returns.**
+  ({pr}) A dry run printed the plan and returned 0 before it reached the
+  `--max-risk` ceiling. It now exits 1 for a step above the ceiling (closes
+  [#561](https://github.com/lacs-project/sysknife/issues/561)).
+```
+
+Say what a user sees and name the flag, exit code or message. A change nobody
+can see, such as an internal rename, adds a fragment whose body is
+`none: <reason>`. The reviewer reads the entry like any other line and may ask
+for different wording. `scripts/check_changelog_fragment.sh` prints this
+template when it refuses, and [changelog.d/README.md](changelog.d/README.md) has
+the full format.
 
 **Check `main` before calling a failure pre-existing.** `main` is green and its CI
 history is public. A failure that appears only on your branch is yours. One that
@@ -365,7 +390,9 @@ A reviewer checks, in this order:
    validator it mirrors, element by element.
 4. **Docs that move with the code.** A user-visible change updates the docs in
    the same PR, and published figures come from `<!-- fig:NAME -->` markers,
-   never typed by hand. The maintainer writes the CHANGELOG entry at merge.
+   never typed by hand. The author writes the CHANGELOG entry, as a fragment in
+   `changelog.d/` (see [Pull request](#4-pull-request)), and the reviewer comments
+   on its wording like any other line.
 5. **A green board.** Every required check passes, `dco` included, on a branch
    that is up to date with `main`.
 
