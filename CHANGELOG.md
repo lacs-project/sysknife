@@ -12,6 +12,8 @@ Releases before `0.2.5` predate the public launch; their notes live in the
 
 ## [Unreleased]
 
+## [0.31.0] — 2026-11-30
+
 ### Added
 
 - **`ProSecurityStatus` reports how exposed an Ubuntu Pro host is to security updates.**
@@ -21,6 +23,16 @@ Releases before `0.2.5` predate the public launch; their notes live in the
   Debian-family planner prompt routes "how exposed is this Ubuntu Pro host to security
   updates?" to it, and story 155 pins the plan to one low-risk step with no parameters
   and neither `AptUpgrade` nor `ProDetach`. Issue #679.
+
+### Changed
+
+- **A pull request that changes production code adds its changelog entry as a fragment.**
+  ([#878](https://github.com/lacs-project/sysknife/pull/878)) The author writes
+  `changelog.d/<slug>.md` with the section on the first line, and `scripts/bump_version.sh`
+  folds the files into `CHANGELOG.md` when a release is cut. `docs-and-hygiene` refuses a
+  pull request that touches `crates/*/src/`, `apps/*/src/`, `packages/` or `packaging/`
+  without one, and `changelog.d/README.md` has the format (closes
+  [#876](https://github.com/lacs-project/sysknife/issues/876)).
 
 ### Fixed
 
@@ -71,6 +83,16 @@ Releases before `0.2.5` predate the public launch; their notes live in the
   and prompts nobody, and a dry run with no ceiling still exits 0. `docs/cli.md` states the
   exit codes (closes [#561](https://github.com/lacs-project/sysknife/issues/561)). Thanks to
   [@yuee3](https://github.com/yuee3).
+
+### Security
+
+- **`curve25519-dalek` moves to 5.1.0 for RUSTSEC-2026-0620.**
+  ([#879](https://github.com/lacs-project/sysknife/pull/879)) The advisory covers wrong
+  scalar-multiplication results in the crate's AVX-512 backend, which a build enables only with
+  `target-cpu=native` or an explicit `avx512` cfg. Neither the release workflow nor the
+  repository's Cargo configuration sets either, so the published binaries did not use that
+  backend. A build from source with those flags did. The crate reaches the daemon through
+  `ed25519-dalek`, which signs the audit chain.
 
 ## [0.30.5] — 2026-11-25
 
