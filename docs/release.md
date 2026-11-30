@@ -145,7 +145,8 @@ git push origin v0.2.5
 ```
 
 `bump_version.sh` writes the version to every site in `release-versions.json`,
-rolls the `## [Unreleased]` section into a dated heading, and then runs
+folds the changelog fragments into `## [Unreleased]`, rolls that section into a
+dated heading, and then runs
 `check_release_versions.sh` itself, so it reports success only when the checker
 agrees. Doing it by hand is what the registry exists to stop: on 2026-09-22 a
 global `sed` of `0.17.0` to `0.18.0` also rewrote the third-party crate
@@ -156,9 +157,10 @@ package outside the workspace moved.
 
 The bump prepares manifest, JSON, lockfile and changelog changes in a temporary
 copy, then installs them only after every step succeeds. A failed lock refresh
-leaves the original release tree untouched. The consistency check also verifies
-each workspace package in `Cargo.lock` and the latest release heading in
-`CHANGELOG.md`; an already-current version is accepted only when those agree.
+leaves the original release tree untouched, and so do the fragments. The
+consistency check also verifies each workspace package in `Cargo.lock` and the
+latest release heading in `CHANGELOG.md`; an already-current version is accepted
+only when those agree.
 
 The version check requires every internal path dependency to carry an inline
 `version` matching the workspace release. Removing that field is an error even
@@ -186,6 +188,30 @@ git config tag.gpgsign true
 
 Verify before pushing: `git tag -v v0.2.15` must report a good signature. An
 unverifiable tag on a published release is worse than an unsigned one.
+
+### Changelog fragments
+
+Each pull request that changes production code adds `changelog.d/<slug>.md`
+(format and template in [changelog.d/README.md](https://github.com/lacs-project/sysknife/blob/main/changelog.d/README.md)), and
+`scripts/check_changelog_fragment.sh` refuses one that does not. The bump is the
+only thing that writes them into `CHANGELOG.md`. It runs the fold first, in the
+temporary copy:
+
+1. It reads each fragment, and stops naming the file when one is malformed.
+2. It expands `{pr}` to `[#N](https://github.com/lacs-project/sysknife/pull/N)`.
+   N is the number in the subject of the commit that added the fragment: `(#N)`
+   at the end of a squash merge, or `Merge pull request #N` on a merge commit. It
+   stops naming the file when the subject has neither. An entry that already
+   carries a link to its pull request is left as written.
+3. It appends each entry to the matching `###` block of `## [Unreleased]`, with the
+   blocks in the order Added, Changed, Fixed, Security and the entries inside a
+   block by pull request number. Entries already written under `## [Unreleased]`
+   stay where they are.
+4. It deletes the fragment files. A fragment whose body is `none: <reason>` is
+   deleted and writes nothing.
+
+The bump refuses a fragment that is not committed, because the temporary copy
+holds tracked files only and the entry would be left out of the release.
 
 ## Manual steps after publication
 
