@@ -15,7 +15,7 @@
 #
 # Pass criteria:
 #   - Plan contains ALL FOUR of: a deployment action, GetLayeredPackages,
-#     ListServices, GetDiskUsage
+#     ListFailedUnits, GetDiskUsage
 #   - Deployment action is ListDeployments OR GetDeploymentHistory
 #   - All steps are low risk
 set -euo pipefail
@@ -37,7 +37,7 @@ ACTIONS=$(echo "$PLAN" | jq -r '.plan.steps[].action')
 
 HAS_DEPLOY=$(echo "$ACTIONS" | grep -cE "ListDeployments|GetDeploymentHistory" || true)
 HAS_LAYERED=$(echo "$ACTIONS" | grep -cE "GetLayeredPackages|AptListInstalled" || true)
-HAS_SERVICES=$(echo "$ACTIONS" | grep -c "ListServices" || true)
+HAS_SERVICES=$(echo "$ACTIONS" | grep -c "ListFailedUnits" || true)
 HAS_DISK=$(echo "$ACTIONS" | grep -c "GetDiskUsage" || true)
 
 # Deployment history is Fedora/OSTree-specific — only assert on Fedora-family hosts.
@@ -58,7 +58,7 @@ if [[ "$HAS_LAYERED" -lt 1 ]]; then
 fi
 
 if [[ "$HAS_SERVICES" -lt 1 ]]; then
-  echo "FAIL: expected ListServices"
+  echo "FAIL: expected ListFailedUnits"
   echo "Actions: $ACTIONS"
   exit 1
 fi

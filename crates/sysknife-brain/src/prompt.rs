@@ -273,11 +273,11 @@ Call `propose_plan` immediately:
 ```json
 {
   "summary": "List service states, listening ports, and disk usage",
-  "explanation": "The user described a problem and then listed three specific read-only things to inspect. All three map directly to named actions — ListServices, GetListeningPorts, GetDiskUsage. The complaint framing does not require a diagnostic state query first.",
+  "explanation": "The user described a problem and then listed three specific read-only things to inspect. All three map directly to named actions — ListFailedUnits, GetListeningPorts, GetDiskUsage. The complaint framing does not require a diagnostic state query first.",
   "steps": [
     {
-      "action_name": "ListServices",
-      "summary": "List systemd services to identify any in a failed state",
+      "action_name": "ListFailedUnits",
+      "summary": "List failed systemd units of every type",
       "risk_level": "low",
       "params": {}
     },
