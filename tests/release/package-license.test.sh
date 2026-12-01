@@ -51,24 +51,31 @@ if not crates:
 
 def _segment_regex(segment):
     # One path segment of a gitignore glob: `*` and `?` stay inside the
-    # segment, and `[...]` classes pass through.
+    # segment, a backslash makes the next character literal, and `[...]`
+    # classes keep their members literal. A `]` right after `[` or `[!`
+    # belongs to the class, and an unclosed `[` is a literal.
     out = []
     i = 0
     while i < len(segment):
         ch = segment[i]
-        if ch == "*":
+        if ch == "\\" and i + 1 < len(segment):
+            i += 1
+            out.append(re.escape(segment[i]))
+        elif ch == "*":
             out.append("[^/]*")
         elif ch == "?":
             out.append("[^/]")
         elif ch == "[":
-            end = segment.find("]", i + 1)
+            start = i + 1
+            negate = start < len(segment) and segment[start] in "!^"
+            if negate:
+                start += 1
+            end = segment.find("]", start + 1)
             if end == -1:
                 out.append(re.escape(ch))
             else:
-                body = segment[i + 1:end]
-                if body.startswith("!"):
-                    body = "^" + body[1:]
-                out.append("[" + body + "]")
+                members = "".join(c if c == "-" else re.escape(c) for c in segment[start:end])
+                out.append("[" + ("^" if negate else "") + members + "]")
                 i = end
         else:
             out.append(re.escape(ch))
@@ -100,7 +107,10 @@ def gitignore_match(path, pattern):
     # directory, which a file path never is. A leading `!` re-includes in
     # gitignore, so it can never drop the file on its own; leave it to the
     # patterns around it rather than guess. Matching is case-sensitive,
-    # like git, on every platform.
+    # like git, on every platform. Trailing whitespace is dropped unless a
+    # backslash escapes it, as Cargo drops it.
+    while pattern[-1:].isspace() and pattern[-2:-1] != "\\":
+        pattern = pattern[:-1]
     if pattern.startswith("!") or pattern.endswith("/"):
         return False
     # Any `/` in the pattern anchors it to the package root — including a
@@ -129,6 +139,18 @@ matcher_cases = [
     ("*.md", False),
     ("LICENSE*/", False),
     ("li?ense", False),
+    # Cargo strips unescaped trailing whitespace and honours backslash escapes,
+    # and a `]` right after `[` is a literal in the class. Each verdict below
+    # was checked against `cargo package --list`.
+    ("LICENSE ", True),
+    ("LICENSE\\ ", False),
+    ("\\LICENSE", True),
+    ("\\#LICENSE", False),
+    ("LICEN[]S]E", True),
+    ("LICEN[!]S]E", False),
+    ("LICEN[!X]E", True),
+    ("LICEN[!S]E", False),
+    ("LICEN[\\w]E", False),
 ]
 for matcher_pattern, matcher_expected in matcher_cases:
     if gitignore_match("LICENSE", matcher_pattern) is not matcher_expected:
@@ -145,6 +167,9 @@ nested_cases = [
     ("sub/LICENSE", "LICENSE", True),
     ("sub/LICENSE", "/LICENSE", False),
     ("sub/LICENSE", "**/LICENSE", True),
+    # An escaped trailing space stays part of the name.
+    ("NOTE ", "NOTE\\ ", True),
+    ("NOTE ", "NOTE ", False),
 ]
 for nested_path, nested_pattern, nested_expected in nested_cases:
     if gitignore_match(nested_path, nested_pattern) is not nested_expected:
