@@ -90,6 +90,7 @@ printf '0\n' > "$count_file"
 if output="$(
     CRATES_IO_CURL="$stub" \
     CRATES_IO_TEST_COUNT_FILE="$count_file" \
+    CRATES_IO_TEST_URL_FILE="$url_file" \
     CRATES_IO_POLL_INTERVAL=15 \
     CRATES_IO_SLEEP=true \
     wait_for_crate_version sysknife-daemon 0.15.0 2>&1
@@ -126,8 +127,10 @@ grep -Fq 'source scripts/crates-index-poll.sh' "$workflow" || {
     exit 1
 }
 
-sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$workflow" \
-    | grep -Fxq 'wait_for_crate_version "$crate" "$VERSION"' || {
+# A herestring and not a pipe: `grep -q` exits at the first match, `sed` then takes
+# SIGPIPE writing the rest of the file, and `pipefail` reports the pipeline as failed.
+trimmed="$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$workflow")"
+grep -Fxq 'wait_for_crate_version "$crate" "$VERSION"' <<<"$trimmed" || {
     printf 'FAIL: release workflow does not wait for the index after publishing\n' >&2
     exit 1
 }
