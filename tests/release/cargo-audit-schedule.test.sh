@@ -4,15 +4,33 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 
-python3 - <<'PY'
+check_cargo_audit() {
+    python3 - "$1" "$2" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 import yaml
 
-workflow_path = Path(".github/workflows/cargo-audit.yml")
-ci_path = Path(".github/workflows/ci.yml")
+
+# Copied from npm-audit-off-pr-path.test.sh. A `${{ false }}` expression loads
+# as the string "${{ false }}", so an identity test against False never sees it.
+def is_boolean(value, expected):
+    if isinstance(value, str):
+        value = value.strip()
+        if value.startswith("${{") and value.endswith("}}"):
+            value = value[3:-2].strip()
+        return value.lower() == str(expected).lower()
+    return value is expected
+
+
+def may_continue_on_error(owner):
+    # Only a literal false guarantees that the step or job stays blocking.
+    return "continue-on-error" in owner and not is_boolean(owner["continue-on-error"], False)
+
+
+workflow_path = Path(sys.argv[1])
+ci_path = Path(sys.argv[2])
 
 if not workflow_path.is_file():
     sys.exit("FAIL: scheduled cargo audit workflow is missing")
@@ -115,9 +133,93 @@ commands = [step.get("run", "") for step in steps if "run" in step]
 if commands.count("cargo audit") != 1:
     sys.exit("FAIL: workflow must run plain cargo audit exactly once")
 
+# The scheduled audit must actually run and must not mask failures. Both the job
+# and the step that runs cargo audit can switch it off or make it non-blocking.
+audit_step = next(step for step in steps if step.get("run") == "cargo audit")
+
+for scope, owner in (("job", cargo_job), ("step", audit_step)):
+    if "if" in owner and not is_boolean(owner["if"], True):
+        sys.exit(f"FAIL: cargo-audit {scope} must run unconditionally, found if: {owner['if']!r}")
+    if may_continue_on_error(owner):
+        sys.exit(
+            f"FAIL: cargo-audit {scope} must not set continue-on-error to anything "
+            f"but false, found {owner['continue-on-error']!r}"
+        )
+
 # Preserve least-privilege permissions.
 if permissions != {"contents": "read"}:
     sys.exit("FAIL: cargo audit workflow must have read-only permissions")
 
 print("Scheduled cargo audit schedule contract passed.")
 PY
+}
+
+check_cargo_audit .github/workflows/cargo-audit.yml .github/workflows/ci.yml
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+cases=0
+mutant_rc=0
+mutant_out=""
+
+# run_mutant NAME SED_PROGRAM: apply one edit to a copy of the workflow and run
+# the contract on the copy. A mutation that changes nothing proves nothing.
+run_mutant() {
+    local name="$1" program="$2" copy="$work/$1.yml"
+    sed -e "$program" .github/workflows/cargo-audit.yml >"$copy"
+    if cmp -s "$copy" .github/workflows/cargo-audit.yml; then
+        echo "FAIL: mutation '$name' changed nothing, so its case proves nothing" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+    mutant_rc=0
+    mutant_out="$(check_cargo_audit "$copy" .github/workflows/ci.yml 2>&1)" || mutant_rc=$?
+}
+
+# expect_red NAME EXPECTED_MESSAGE SED_PROGRAM
+expect_red() {
+    run_mutant "$1" "$3"
+    if [[ $mutant_rc -eq 0 ]]; then
+        echo "FAIL: '$1' passed the contract but must be rejected" >&2
+        exit 1
+    fi
+    if ! grep -Fq -- "$2" <<<"$mutant_out"; then
+        echo "FAIL: '$1' was rejected for the wrong reason (wanted '$2'): $mutant_out" >&2
+        exit 1
+    fi
+}
+
+# expect_green NAME SED_PROGRAM
+expect_green() {
+    run_mutant "$1" "$2"
+    if [[ $mutant_rc -ne 0 ]]; then
+        echo "FAIL: '$1' is a valid workflow but the contract rejected it: $mutant_out" >&2
+        exit 1
+    fi
+}
+
+job='/^  cargo-audit:$/a\'
+step='/run: cargo audit$/a\'
+
+expect_red job-if-false "cargo-audit job must run unconditionally" "${job}    if: false"
+expect_red job-if-expression-false "cargo-audit job must run unconditionally" "${job}"'    if: ${{ false }}'
+expect_red job-if-never-on-schedule "cargo-audit job must run unconditionally" "${job}    if: github.event_name == 'push'"
+expect_red job-continue-true "cargo-audit job must not set continue-on-error" "${job}    continue-on-error: true"
+expect_red job-continue-expression "cargo-audit job must not set continue-on-error" "${job}"'    continue-on-error: ${{ true }}'
+expect_red step-if-false "cargo-audit step must run unconditionally" "${step}        if: false"
+expect_red step-if-expression-false "cargo-audit step must run unconditionally" "${step}"'        if: ${{ false }}'
+expect_red step-continue-true "cargo-audit step must not set continue-on-error" "${step}        continue-on-error: true"
+expect_red step-continue-expression "cargo-audit step must not set continue-on-error" "${step}"'        continue-on-error: ${{ true }}'
+expect_red audit-failure-ignored "workflow must run plain cargo audit exactly once" 's/run: cargo audit$/run: cargo audit || true/'
+expect_red cron-weekly "cargo audit must run daily at 06:17 UTC" 's/17 6 \* \* \*/17 6 * * 1/'
+
+expect_green job-if-true "${job}    if: true"
+expect_green job-if-expression-true "${job}"'    if: ${{ true }}'
+expect_green step-continue-false "${step}        continue-on-error: false"
+
+expected_cases=14
+if [[ $cases -ne $expected_cases ]]; then
+    echo "FAIL: ran $cases fixture cases, expected $expected_cases" >&2
+    exit 1
+fi
+echo "Cargo audit fixture cases passed ($cases)."
