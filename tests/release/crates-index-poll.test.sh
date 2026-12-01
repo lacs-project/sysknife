@@ -18,7 +18,9 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 count_file="${tmp}/count"
+url_file="${tmp}/url"
 printf '0\n' > "$count_file"
+: > "$url_file"
 
 stub="${tmp}/curl-stub"
 cat > "$stub" <<'EOF'
@@ -27,6 +29,7 @@ set -euo pipefail
 count="$(cat "$CRATES_IO_TEST_COUNT_FILE")"
 count=$((count + 1))
 printf '%s\n' "$count" > "$CRATES_IO_TEST_COUNT_FILE"
+printf '%s\n' "${@: -1}" >> "$CRATES_IO_TEST_URL_FILE"
 case "$count" in
     1|2|3) printf '404' ;;
     *) printf '200' ;;
@@ -36,6 +39,7 @@ chmod +x "$stub"
 
 CRATES_IO_CURL="$stub" \
 CRATES_IO_TEST_COUNT_FILE="$count_file" \
+CRATES_IO_TEST_URL_FILE="$url_file" \
 CRATES_IO_POLL_TIMEOUT=3 \
 CRATES_IO_POLL_INTERVAL=1 \
 CRATES_IO_SLEEP=true \
@@ -43,6 +47,11 @@ wait_for_crate_version sysknife-daemon 0.15.0
 
 [[ "$(cat "$count_file")" == "4" ]] || {
     printf 'FAIL: expected 4 poll requests, got %s\n' "$(cat "$count_file")" >&2
+    exit 1
+}
+
+grep -Fxq 'https://crates.io/api/v1/crates/sysknife-daemon/0.15.0' "$url_file" || {
+    printf 'FAIL: helper polled wrong URL: %s\n' "$(cat "$url_file")" >&2
     exit 1
 }
 
@@ -54,6 +63,7 @@ set -euo pipefail
 count="$(cat "$CRATES_IO_TEST_COUNT_FILE")"
 count=$((count + 1))
 printf '%s\n' "$count" > "$CRATES_IO_TEST_COUNT_FILE"
+printf '%s\n' "${@: -1}" >> "$CRATES_IO_TEST_URL_FILE"
 printf '404'
 EOF
 chmod +x "$stub"
@@ -61,6 +71,7 @@ chmod +x "$stub"
 if output="$(
     CRATES_IO_CURL="$stub" \
     CRATES_IO_TEST_COUNT_FILE="$count_file" \
+    CRATES_IO_TEST_URL_FILE="$url_file" \
     CRATES_IO_POLL_TIMEOUT=2 \
     CRATES_IO_POLL_INTERVAL=1 \
     CRATES_IO_SLEEP=true \
@@ -79,6 +90,7 @@ printf '0\n' > "$count_file"
 if output="$(
     CRATES_IO_CURL="$stub" \
     CRATES_IO_TEST_COUNT_FILE="$count_file" \
+    CRATES_IO_TEST_URL_FILE="$url_file" \
     CRATES_IO_POLL_INTERVAL=15 \
     CRATES_IO_SLEEP=true \
     wait_for_crate_version sysknife-daemon 0.15.0 2>&1
@@ -115,7 +127,10 @@ grep -Fq 'source scripts/crates-index-poll.sh' "$workflow" || {
     exit 1
 }
 
-grep -Fq 'wait_for_crate_version "$crate" "$VERSION"' "$workflow" || {
+# A herestring and not a pipe: `grep -q` exits at the first match, `sed` then takes
+# SIGPIPE writing the rest of the file, and `pipefail` reports the pipeline as failed.
+trimmed="$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$workflow")"
+grep -Fxq 'wait_for_crate_version "$crate" "$VERSION"' <<<"$trimmed" || {
     printf 'FAIL: release workflow does not wait for the index after publishing\n' >&2
     exit 1
 }
