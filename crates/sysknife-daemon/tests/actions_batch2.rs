@@ -16,6 +16,7 @@ fn services_family_covers_list_control_and_logs() {
         names,
         vec![
             "ListServices",
+            "ListFailedUnits",
             "StartService",
             "StopService",
             "RestartService",

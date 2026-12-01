@@ -121,6 +121,7 @@ pub const KNOWN_ACTION_NAMES: &[&str] = &[
     "ReplaceLayeredPackage",
     "RemoveBasePackage",
     "ListServices",
+    "ListFailedUnits",
     "ListTimers",
     "ReloadDaemon",
     "CreateScheduledJob",

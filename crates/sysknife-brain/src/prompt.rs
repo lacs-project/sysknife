@@ -262,7 +262,7 @@ actions. Do NOT call `get_system_state` to "gather context" first.
 User: "Something broke after my last system update — tell me if any services are in a failed state, show me what is listening on the network, and check how much disk space is left"
 
 Three explicit read-only requests, each mapping directly to an action:
-- "services in a failed state" → `ListServices`
+- "services in a failed state" → `ListFailedUnits`
 - "what is listening on the network" → `GetListeningPorts`
 - "how much disk space is left" → `GetDiskUsage`
 
@@ -273,11 +273,11 @@ Call `propose_plan` immediately:
 ```json
 {
   "summary": "List service states, listening ports, and disk usage",
-  "explanation": "The user described a problem and then listed three specific read-only things to inspect. All three map directly to named actions — ListServices, GetListeningPorts, GetDiskUsage. The complaint framing does not require a diagnostic state query first.",
+  "explanation": "The user described a problem and then listed three specific read-only things to inspect. All three map directly to named actions — ListFailedUnits, GetListeningPorts, GetDiskUsage. The complaint framing does not require a diagnostic state query first.",
   "steps": [
     {
-      "action_name": "ListServices",
-      "summary": "List systemd services to identify any in a failed state",
+      "action_name": "ListFailedUnits",
+      "summary": "List failed systemd units of every type",
       "risk_level": "low",
       "params": {}
     },
@@ -417,7 +417,7 @@ const CROSS_DISTRO_RISK_TABLES: &str = r#"
 ### Low risk — no approval required, always audited
 
 {STATE_ACTION_ENTRY}CollectDiagnostics,
-ListServices, GetServiceLogs, GetServiceStatus, ListTimers,
+ListServices, ListFailedUnits, GetServiceLogs, GetServiceStatus, ListTimers,
 GetNetworkStatus, GetDiskUsage, GetDateTime, ListProcesses, GetMemoryInfo,
 GetAuthorizedKeys, ListContainers, GetContainerInfo,
 ListUsers, ListGroups, ListJobHistory,
@@ -504,6 +504,7 @@ const SERVICE_DISAMBIGUATION: &str = r#"## Service action disambiguation
 - `ReloadService` — sends reload signal (SIGHUP/ExecReload) without stopping the unit. Use for "reload config" or "apply config changes without downtime". Only valid if the unit supports reload. Do NOT use if the user says restart.
 - `ReloadDaemon` — runs `systemctl daemon-reload` to pick up changed unit files. Use after unit files are created or edited, before start/enable. Not a substitute for ReloadService.
 - `GetServiceStatus` — detailed status of a single unit (active state, recent logs, PID). Use for "is X running?" or "show me the status of Y". Prefer over ListServices when asking about a specific unit.
+- `ListFailedUnits` — lists ONLY failed units, of every type (services, timers, mounts, sockets, …) in one call. Use for "what's broken?", "what failed?", "is anything in a failed state?". Prefer over ListServices, which lists every unit and buries the failed ones in the full table.
 - `ListTimers` — shows all systemd timer units with next/last trigger times. Use for "what scheduled jobs exist?" or "when does X run?".
 "#;
 
@@ -514,7 +515,7 @@ These are the EXACT JSON param keys the daemon accepts. Use the key names
 below verbatim — the daemon rejects unknown or misspelled keys.
 
 **No params** — use `{}`: {STATE_ACTION_ENTRY}CollectDiagnostics,
-ListServices, ListTimers, ReloadDaemon, GetDiskUsage, ListProcesses,
+ListServices, ListFailedUnits, ListTimers, ReloadDaemon, GetDiskUsage, ListProcesses,
 GetMemoryInfo, GetDateTime, GetNetworkStatus,
 ListUsers, ListGroups.
 
