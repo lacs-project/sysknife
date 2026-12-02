@@ -2745,6 +2745,31 @@ async fn update_terminal_status(
     unreachable!("bounded retry loop always returns")
 }
 
+/// Unwind an `Execute` that was refused after its approval was consumed.
+///
+/// `claim_approved_for_execution` has already moved the transaction to
+/// `Running` and the approval cannot be used again, so a refusal that only
+/// returned an error would leave the row `Running` until the daemon restarted.
+/// Mark it `Failed` (which also writes the `status_failed` audit event) and
+/// release the exclusion locks.
+async fn refuse_claimed_execute(
+    state: &DaemonState,
+    caller: &CallerAttribution,
+    transaction_id: &str,
+    claimed: &[crate::actions::ExclusiveResource],
+    request_hash: &str,
+) {
+    release_exclusive_slots(state, claimed, request_hash).await;
+    match update_terminal_status(state, transaction_id, JobState::Failed).await {
+        Ok(()) => {
+            forward_status_change_event(state, transaction_id, &caller.role(), JobState::Failed)
+        }
+        Err(e) => eprintln!(
+            "[sysknife-daemon] failed to mark refused transaction {transaction_id} as Failed: {e}"
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_execute(
     framed: &mut FramedStream<impl AsyncRead + AsyncWrite + Unpin>,
@@ -3005,7 +3030,8 @@ async fn handle_execute(
         let approved_preview = match state.audit.get_preview(transaction_id).await {
             Ok(Some(p)) => p,
             Ok(None) => {
-                release_exclusive_slots(state, &to_claim, &stored_hash).await;
+                refuse_claimed_execute(state, caller, transaction_id, &to_claim, &stored_hash)
+                    .await;
                 return send_error(
                     framed,
                     request_id,
@@ -3015,7 +3041,8 @@ async fn handle_execute(
                 .await;
             }
             Err(e) => {
-                release_exclusive_slots(state, &to_claim, &stored_hash).await;
+                refuse_claimed_execute(state, caller, transaction_id, &to_claim, &stored_hash)
+                    .await;
                 return send_error(
                     framed,
                     request_id,
@@ -3028,7 +3055,8 @@ async fn handle_execute(
         let live = match simulate_autoremove_set(&runner).await {
             Ok(s) => s,
             Err(e) => {
-                release_exclusive_slots(state, &to_claim, &stored_hash).await;
+                refuse_claimed_execute(state, caller, transaction_id, &to_claim, &stored_hash)
+                    .await;
                 return send_error(
                     framed,
                     request_id,
@@ -3039,7 +3067,7 @@ async fn handle_execute(
             }
         };
         if let Err(reason) = verify_autoremove_binding(&approved_preview.proposed_change, &live) {
-            release_exclusive_slots(state, &to_claim, &stored_hash).await;
+            refuse_claimed_execute(state, caller, transaction_id, &to_claim, &stored_hash).await;
             return send_error(framed, request_id, "stale_approval", reason).await;
         }
     }
@@ -3051,7 +3079,8 @@ async fn handle_execute(
         let approved_preview = match state.audit.get_preview(transaction_id).await {
             Ok(Some(p)) => p,
             Ok(None) => {
-                release_exclusive_slots(state, &to_claim, &stored_hash).await;
+                refuse_claimed_execute(state, caller, transaction_id, &to_claim, &stored_hash)
+                    .await;
                 return send_error(
                     framed,
                     request_id,
@@ -3061,7 +3090,8 @@ async fn handle_execute(
                 .await;
             }
             Err(e) => {
-                release_exclusive_slots(state, &to_claim, &stored_hash).await;
+                refuse_claimed_execute(state, caller, transaction_id, &to_claim, &stored_hash)
+                    .await;
                 return send_error(
                     framed,
                     request_id,
@@ -3072,7 +3102,7 @@ async fn handle_execute(
             }
         };
         let Some(index) = params.get("index").and_then(Value::as_u64) else {
-            release_exclusive_slots(state, &to_claim, &stored_hash).await;
+            refuse_claimed_execute(state, caller, transaction_id, &to_claim, &stored_hash).await;
             return send_error(
                 framed,
                 request_id,
@@ -3084,7 +3114,8 @@ async fn handle_execute(
         let live = match resolve_deployment_identity(&runner, index as u32).await {
             Ok(identity) => identity,
             Err(e) => {
-                release_exclusive_slots(state, &to_claim, &stored_hash).await;
+                refuse_claimed_execute(state, caller, transaction_id, &to_claim, &stored_hash)
+                    .await;
                 return send_error(
                     framed,
                     request_id,
@@ -3095,7 +3126,7 @@ async fn handle_execute(
             }
         };
         if let Err(reason) = verify_deployment_binding(&approved_preview.proposed_change, &live) {
-            release_exclusive_slots(state, &to_claim, &stored_hash).await;
+            refuse_claimed_execute(state, caller, transaction_id, &to_claim, &stored_hash).await;
             return send_error(framed, request_id, "stale_approval", reason).await;
         }
     }
@@ -4182,6 +4213,7 @@ mod tests {
     async fn execute_refuses_autoremove_when_the_deletion_set_drifted() {
         let dir = tempdir().unwrap();
         let state = test_state(&dir);
+        let audit = Arc::clone(&state.audit);
         let (client, server) = tokio::net::UnixStream::pair().unwrap();
         // Preview sees {pkga, pkgb}; by execute pkgb is no longer removable -> drift.
         let (runner, calls) =
@@ -4245,6 +4277,105 @@ mod tests {
             calls_probe.load(std::sync::atomic::Ordering::SeqCst),
             2,
             "apt-get -s autoremove must run once per phase"
+        );
+        // The refusal consumed the approval, so the transaction must not stay
+        // `Running`.
+        let record = audit.get(&txid).await.unwrap().unwrap();
+        assert_eq!(
+            record.status,
+            JobState::Failed,
+            "refused execute left {record:?}"
+        );
+    }
+
+    /// Answers `rpm-ostree status --json` with the next scripted checksum for
+    /// slot 0, so a test can move a different deployment into the slot between
+    /// preview and execute.
+    struct ScriptedDeploymentRunner {
+        checksums: Vec<&'static str>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl CommandRunner for ScriptedDeploymentRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, io::Error> {
+            if program == "rpm-ostree" && args == ["status", "--json"] {
+                let i = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let checksum = self.checksums.get(i).expect("unexpected rpm-ostree call");
+                return Ok(format!(
+                    r#"{{"deployments":[{{"checksum":"{checksum}"}}]}}"#
+                ));
+            }
+            Ok(String::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_a_deployment_pin_when_the_slot_changed_and_marks_it_failed() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(&dir);
+        // Deployment actions are Fedora Atomic only; do not depend on the host.
+        state.host_distro = Some(sysknife_core::distro::DistroId::FedoraSilverblue { version: 41 });
+        let audit = Arc::clone(&state.audit);
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        // Preview sees `aaa` in slot 0; by execute `bbb` has moved into it.
+        let runner: Arc<dyn CommandRunner + Send + Sync> = Arc::new(ScriptedDeploymentRunner {
+            checksums: vec!["aaa", "bbb"],
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        tokio::spawn(async move {
+            unix_connection_handler(
+                server,
+                state,
+                runner,
+                uid_caller_with(1000, CallerRole::Admin),
+            )
+            .await;
+        });
+
+        let mut framed = FramedStream::new(client);
+        framed
+            .send(
+                &serde_json::to_vec(&json!({
+                    "type": "preview",
+                    "request_id": "r1",
+                    "action_name": "PinDeployment",
+                    "params": { "index": 0 }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let resp: Value = serde_json::from_slice(&framed.recv().await.unwrap()).unwrap();
+        assert_eq!(resp["type"], "preview_response", "{resp}");
+        let txid = resp["transaction_id"].as_str().unwrap().to_string();
+        let receipt = approve_preview(&mut framed, &txid).await;
+
+        framed
+            .send(
+                &serde_json::to_vec(&json!({
+                    "type": "execute",
+                    "request_id": "r2",
+                    "transaction_id": txid,
+                    "action_name": "PinDeployment",
+                    "params": { "index": 0 },
+                    "approval_receipt": receipt
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let exec: Value = serde_json::from_slice(&framed.recv().await.unwrap()).unwrap();
+        assert_eq!(
+            exec["type"], "error_response",
+            "a moved deployment must be refused: {exec}"
+        );
+        assert_eq!(exec["category"], "stale_approval", "{exec}");
+        // The refusal consumed the approval, so the transaction must not stay
+        // `Running`.
+        let record = audit.get(&txid).await.unwrap().unwrap();
+        assert_eq!(
+            record.status,
+            JobState::Failed,
+            "refused execute left {record:?}"
         );
     }
 
@@ -4420,6 +4551,7 @@ mod tests {
     async fn execute_refuses_when_the_autoremove_re_simulate_fails() {
         let dir = tempdir().unwrap();
         let state = test_state(&dir);
+        let audit = Arc::clone(&state.audit);
         let (client, server) = tokio::net::UnixStream::pair().unwrap();
         // Preview captures a set; the execute-time re-simulate fails -> refuse
         // (execution_failure), never fall through to an unbound autoremove.
@@ -4453,6 +4585,14 @@ mod tests {
                 .unwrap()
                 .contains("confirm the autoremove set"),
             "{exec}"
+        );
+        // The refusal consumed the approval, so the transaction must not stay
+        // `Running`.
+        let record = audit.get(&txid).await.unwrap().unwrap();
+        assert_eq!(
+            record.status,
+            JobState::Failed,
+            "refused execute left {record:?}"
         );
     }
 
