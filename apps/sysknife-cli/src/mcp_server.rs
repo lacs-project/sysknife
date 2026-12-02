@@ -77,8 +77,28 @@ use sysknife_core::action_family::action_requires_distro;
 use sysknife_core::distro::DistroId;
 use sysknife_daemon::actions::OBSERVER_MUTATING_ACTIONS;
 
-use crate::client::{DaemonClient, DescribeInfo, SocketTarget};
+use crate::client::{DaemonClient, DescribeInfo, HostIdentity, SocketTarget};
 use crate::error::CliError;
+
+/// MCP wire shape of the answering daemon's identity (#621). Declared here so
+/// the JsonSchema derive (for the tools/list schema) stays in this crate;
+/// `HostIdentity` in `client.rs` has no schemars dependency.
+#[derive(Debug, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
+pub struct HostIdentityOutput {
+    /// The daemon's `host_name`.
+    pub name: String,
+    /// The daemon's `machine_id_hash`, when it reports one.
+    pub machine_id_hash: Option<String>,
+}
+
+impl HostIdentityOutput {
+    fn from_identity(identity: &HostIdentity) -> Self {
+        Self {
+            name: identity.name.clone(),
+            machine_id_hash: identity.machine_id_hash.clone(),
+        }
+    }
+}
 use crate::runner::{
     audit_anchor_json, combined_verification_exit_code, empty_unanchored_chain,
     resolve_socket_target, status_word, unchecked_audit_anchor_json, verify_configured_anchor,
@@ -278,6 +298,13 @@ pub struct PlanOutput {
     pub summary: String,
     /// Longer explanation of why this plan was chosen.
     pub explanation: String,
+    /// Which daemon this plan belongs to (#621). A transaction id is only
+    /// valid on the daemon that minted it; `null` when the daemon could not
+    /// be asked — do not guess.
+    pub host: Option<HostIdentityOutput>,
+    /// Top-level warnings; currently only the host-unreachable warning from
+    /// the `host: null` case.
+    pub warnings: Vec<String>,
     /// Ordered list of steps to execute.
     pub steps: Vec<PlanStepOutput>,
 }
@@ -377,6 +404,12 @@ pub struct ExecuteOutput {
     pub steps: Vec<StepResult>,
     /// True if any step requires a reboot to take effect.
     pub needs_reboot: bool,
+    /// Which daemon executed these steps (#621). `null` when the daemon could
+    /// not be asked — do not guess.
+    pub host: Option<HostIdentityOutput>,
+    /// Top-level warnings; currently only the host-unreachable warning from
+    /// the `host: null` case.
+    pub warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -967,6 +1000,11 @@ impl SysknifeMcpServer {
         self.enrich(&mut output, &client)
             .await
             .map_err(tool_error)?;
+        // One extra probe: name the host this plan belongs to (#621). A
+        // transaction id is only valid on the daemon that minted it.
+        let (host, host_warnings) = execute_host_attribution(&client).await;
+        output.host = host;
+        output.warnings = host_warnings;
         Ok(Json(sanitised(output).map_err(tool_error)?))
     }
 
@@ -986,7 +1024,8 @@ impl SysknifeMcpServer {
         Parameters(ExecuteInput { steps }): Parameters<ExecuteInput>,
     ) -> Result<Json<ExecuteOutput>, ErrorData> {
         let steps = steps.into_iter().map(StepRequest::from).collect();
-        let output = execute_steps_inner(steps, None).await.map_err(tool_error)?;
+        let client = DaemonClient::new(resolve_socket_target());
+        let output = execute_and_attribute(client, steps, None).await.map_err(tool_error)?;
         Ok(Json(sanitised(output).map_err(tool_error)?))
     }
 
@@ -1293,6 +1332,35 @@ async fn refuse_unapprovable_steps(
     }
 }
 
+/// One best-effort `QueryState` probe for result attribution (#621), run on
+/// the blocking thread pool like `doctor_inner`'s daemon ping. Returns
+/// `(identity, warnings)`: `identity` is `None` when the daemon could not be
+/// asked, and `warnings` then carries the reason. The caller reports
+/// `host: null` — never an invented name.
+async fn host_attribution(client: &DaemonClient) -> (Option<HostIdentityOutput>, Vec<String>) {
+    let probe = client.clone();
+    match tokio::task::spawn_blocking(move || probe.host_identity()).await {
+        Ok(Some(identity)) => (
+            Some(HostIdentityOutput::from_identity(&identity)),
+            Vec::new(),
+        ),
+        Ok(None) => (
+            None,
+            vec!["could not reach the daemon to identify the host; host is null".to_string()],
+        ),
+        Err(e) => (None, vec![format!("host identification join error: {e}")]),
+    }
+}
+
+/// Name the daemon that would execute these steps (#621), so an agent with
+/// two MCP entries can tell whose transaction ids these are. Best-effort:
+/// `host: null` plus a warning when the daemon cannot answer.
+async fn execute_host_attribution(
+    client: &DaemonClient,
+) -> (Option<HostIdentityOutput>, Vec<String>) {
+    host_attribution(client).await
+}
+
 async fn execute_steps_with_client(
     client: DaemonClient,
     steps: Vec<StepRequest>,
@@ -1402,6 +1470,8 @@ async fn execute_steps_with_client(
     Ok(ExecuteOutput {
         steps: results,
         needs_reboot: plan_needs_reboot,
+        host: None,
+        warnings: Vec::new(),
     })
 }
 
@@ -2146,6 +2216,8 @@ mod boundary_tests {
             intent: "install nginx".to_string(),
             summary: "one step".to_string(),
             explanation: "because".to_string(),
+            host: None,
+            warnings: Vec::new(),
             steps: vec![PlanStepOutput {
                 action_name: "InstallPackages".to_string(),
                 summary: "install nginx".to_string(),
@@ -2178,6 +2250,8 @@ mod boundary_tests {
                 rollback_ref: Some("snapshot-1".to_string()),
             }],
             needs_reboot: false,
+            host: None,
+            warnings: Vec::new(),
         };
         poisoned_round_trip(output, "sysknife_execute");
     }
@@ -2227,6 +2301,8 @@ mod boundary_tests {
             intent: "x".to_string(),
             summary: "x".to_string(),
             explanation: "x".to_string(),
+            host: None,
+            warnings: Vec::new(),
             steps: vec![PlanStepOutput {
                 params: params.clone(),
                 ..Default::default()
@@ -2276,6 +2352,8 @@ mod boundary_tests {
             intent: "x".to_string(),
             summary: "x".to_string(),
             explanation: "x".to_string(),
+            host: None,
+            warnings: Vec::new(),
             steps: vec![PlanStepOutput {
                 proposed_change: json!({ format!("unit{PAYLOAD}"): "restart" }),
                 ..Default::default()
@@ -2964,6 +3042,8 @@ mod tests {
             intent: "set the timezone".to_string(),
             summary: "plan".to_string(),
             explanation: String::new(),
+            host: None,
+            warnings: Vec::new(),
             steps: vec![PlanStepOutput {
                 action_name: "SetTimezone".to_string(),
                 params: serde_json::json!({ "timezone": "UTC" }),
@@ -3426,6 +3506,16 @@ mod tests {
                     let Ok(raw) = framed.recv().await else { return };
                     let req: serde_json::Value = serde_json::from_slice(&raw).unwrap();
                     let resp = match req["type"].as_str() {
+                        Some("query_state") => serde_json::json!({
+                            "type": "state_response",
+                            "request_id": req["request_id"],
+                            "state": {
+                                "host_name": "web01", "deployment": "",
+                                "services": [], "flatpaks": [], "toolboxes": [],
+                                "layered_packages": [], "containers": [],
+                                "users": []
+                            }
+                        }),
                         Some("query_history") => serde_json::json!({
                         "type": "history_response",
                         "request_id": req["request_id"],
@@ -3544,6 +3634,18 @@ mod tests {
         assert!(result.steps[0].summary.contains("stale_approval"));
         assert_eq!(result.steps[0].transaction_id, "tx-abc123");
         assert!(!result.needs_reboot);
+
+        // #621: both results must name the daemon that answered. The mock
+        // reports host_name = "web01"; the attribution probe reuses it.
+        let (plan_host, _) = host_attribution(&client()).await;
+        assert_eq!(
+            plan_host.as_ref().map(|h| h.name.as_str()),
+            Some("web01"),
+            "the plan must carry the host it belongs to"
+        );
+        let (exec_host, exec_warnings) = execute_host_attribution(&client()).await;
+        assert_eq!(exec_host.as_ref().map(|h| h.name.as_str()), Some("web01"));
+        assert!(exec_warnings.is_empty());
 
         server.abort();
     }

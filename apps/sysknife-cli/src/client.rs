@@ -41,6 +41,16 @@ use sysknife_core::distro::DistroId;
 use sysknife_types::MAX_MESSAGE_BYTES;
 use sysknife_types::{ApprovalReceipt, PreviewEnvelope, ResultEnvelope, TransactionId};
 
+/// Which daemon answered, for MCP result attribution (#621).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HostIdentity {
+    /// The daemon's `host_name` from `QueryState`.
+    pub name: String,
+    /// The daemon's `machine_id_hash` (#146), when it reports one — the
+    /// stable identity across hostname changes and duplicates.
+    pub machine_id_hash: Option<String>,
+}
+
 pub use sysknife_cli::fleet_previews::PreparedPreview;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -359,6 +369,7 @@ pub struct DescribeInfo {
 }
 
 /// Client for the sysknife-daemon socket (Unix or vsock).
+#[derive(Clone)]
 pub struct DaemonClient {
     target: SocketTarget,
 }
@@ -571,6 +582,39 @@ impl DaemonClient {
             // as a machine-id that matches anything.
             .filter(|s| !s.is_empty())
             .map(String::from)
+    }
+
+    /// Best-effort host identity for MCP result attribution (#621): which host
+    /// answered, so an agent with two daemons wired up can tell their results
+    /// apart. Any failure — no daemon reachable, a timeout, a missing
+    /// `host_name` — yields `None`, and the caller reports `host: null` rather
+    /// than inventing a name.
+    pub fn host_identity(&self) -> Option<HostIdentity> {
+        let mut stream = self.connect_sync().ok()?;
+        let req = serde_json::to_vec(&serde_json::json!({
+            "type": "query_state",
+            "request_id": "mcp-host-identity"
+        }))
+        .ok()?;
+        stream.write_frame(&req).ok()?;
+        let raw = stream.read_frame().ok()?;
+        let resp: Value = serde_json::from_slice(&raw).ok()?;
+        let state = resp.get("state")?;
+        let name = match state.get("host_name").and_then(|h| h.as_str()) {
+            // Symmetric with CuratedState: a daemon that reports an empty
+            // host_name is broken, not nameless.
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => return None,
+        };
+        let machine_id_hash = state
+            .get("machine_id_hash")
+            .and_then(|h| h.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        Some(HostIdentity {
+            name,
+            machine_id_hash,
+        })
     }
 
     fn query_action_inner(
@@ -1201,6 +1245,50 @@ mod tests {
         handle.join().unwrap();
         let _ = std::fs::remove_file(&socket_path);
         assert_eq!(got.as_deref(), Some("abc123"));
+    }
+
+    // ── host_identity (#621) ─────────────────────────────────────────────
+
+    #[test]
+    fn host_identity_reports_the_daemons_name_and_hash() {
+        let socket_path = temp_socket_path();
+        let handle = serve_sync(&socket_path, |mut stream| {
+            let raw = read_framed(&mut stream).unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["type"].as_str(), Some("query_state"));
+            let resp = state_response_with(Some("abc123"), &req["request_id"]);
+            write_framed(&mut stream, &serde_json::to_vec(&resp).unwrap()).unwrap();
+        });
+        let got = DaemonClient::new(socket_path.clone()).host_identity();
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&socket_path);
+        let got = got.expect("a healthy mock daemon answers the host probe");
+        assert_eq!(got.name, "h");
+        assert_eq!(got.machine_id_hash.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn host_identity_is_none_when_the_daemon_omits_host_name() {
+        let socket_path = temp_socket_path();
+        let handle = serve_sync(&socket_path, |mut stream| {
+            let raw = read_framed(&mut stream).unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            // Strip host_name: an older/broken daemon that cannot say who it is.
+            let resp = serde_json::json!({
+                "type": "state_response",
+                "request_id": req["request_id"],
+                "state": {
+                    "deployment": "", "services": [], "flatpaks": [],
+                    "toolboxes": [], "layered_packages": [], "containers": [],
+                    "users": []
+                }
+            });
+            write_framed(&mut stream, &serde_json::to_vec(&resp).unwrap()).unwrap();
+        });
+        let got = DaemonClient::new(socket_path.clone()).host_identity();
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&socket_path);
+        assert_eq!(got, None, "no name means no attribution — never invent one");
     }
 
     #[test]
