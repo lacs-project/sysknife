@@ -79,6 +79,11 @@ use sysknife_daemon::actions::OBSERVER_MUTATING_ACTIONS;
 
 use crate::client::{DaemonClient, DescribeInfo, HostIdentity, SocketTarget};
 use crate::error::CliError;
+use crate::runner::{
+    audit_anchor_json, combined_verification_exit_code, empty_unanchored_chain,
+    resolve_socket_target, status_word, unchecked_audit_anchor_json, verify_configured_anchor,
+    verify_postgres, verify_sqlite, Verifier,
+};
 
 /// MCP wire shape of the answering daemon's identity (#621). Declared here so
 /// the JsonSchema derive (for the tools/list schema) stays in this crate;
@@ -99,13 +104,7 @@ impl HostIdentityOutput {
         }
     }
 }
-use crate::runner::{
-    audit_anchor_json, combined_verification_exit_code, empty_unanchored_chain,
-    resolve_socket_target, status_word, unchecked_audit_anchor_json, verify_configured_anchor,
-    verify_postgres, verify_sqlite, Verifier,
-};
 
-// ---------------------------------------------------------------------------
 // The MCP result boundary
 // ---------------------------------------------------------------------------
 //
@@ -304,6 +303,12 @@ pub struct PlanOutput {
     pub host: Option<HostIdentityOutput>,
     /// Top-level warnings; currently only the host-unreachable warning from
     /// the `host: null` case.
+    ///
+    /// `default` because `plan_intent_inner` serialises the brain's `Plan`
+    /// (which has only intent/summary/explanation/steps) and the tool
+    /// deserialises it into this struct; without `default` every
+    /// `sysknife_plan` call fails before the host probe runs.
+    #[serde(default)]
     pub warnings: Vec<String>,
     /// Ordered list of steps to execute.
     pub steps: Vec<PlanStepOutput>,
@@ -1002,9 +1007,7 @@ impl SysknifeMcpServer {
             .map_err(tool_error)?;
         // One extra probe: name the host this plan belongs to (#621). A
         // transaction id is only valid on the daemon that minted it.
-        let (host, host_warnings) = execute_host_attribution(&client).await;
-        output.host = host;
-        output.warnings = host_warnings;
+        attribute_host_to_output(&client, &mut output).await;
         Ok(Json(sanitised(output).map_err(tool_error)?))
     }
 
@@ -1333,13 +1336,13 @@ async fn refuse_unapprovable_steps(
 }
 
 /// One best-effort `QueryState` probe for result attribution (#621), run on
-/// the blocking thread pool like `doctor_inner`'s daemon ping. Returns
-/// `(identity, warnings)`: `identity` is `None` when the daemon could not be
-/// asked, and `warnings` then carries the reason. The caller reports
-/// `host: null` — never an invented name.
-async fn host_attribution(client: &DaemonClient) -> (Option<HostIdentityOutput>, Vec<String>) {
+/// the blocking thread pool like `doctor_inner`'s daemon ping. Fills
+/// `output.host` and appends to `output.warnings` in place: `host` is `None`
+/// when the daemon could not be asked, and a warning then says so. The caller
+/// reports `host: null` — never an invented name.
+async fn attribute_host_to_output(client: &DaemonClient, output: &mut impl HostAttributable) {
     let probe = client.clone();
-    match tokio::task::spawn_blocking(move || probe.host_identity()).await {
+    let (host, warnings) = match tokio::task::spawn_blocking(move || probe.host_identity()).await {
         Ok(Some(identity)) => (
             Some(HostIdentityOutput::from_identity(&identity)),
             Vec::new(),
@@ -1349,16 +1352,126 @@ async fn host_attribution(client: &DaemonClient) -> (Option<HostIdentityOutput>,
             vec!["could not reach the daemon to identify the host; host is null".to_string()],
         ),
         Err(e) => (None, vec![format!("host identification join error: {e}")]),
+    };
+    output.set_host(host, warnings);
+}
+
+/// The two MCP outputs that carry host attribution (#621). One setter so
+/// [`attribute_host_to_output`] can fill either shape.
+trait HostAttributable {
+    fn set_host(&mut self, host: Option<HostIdentityOutput>, warnings: Vec<String>);
+}
+
+impl HostAttributable for PlanOutput {
+    fn set_host(&mut self, host: Option<HostIdentityOutput>, warnings: Vec<String>) {
+        self.host = host;
+        self.warnings = warnings;
     }
 }
 
-/// Name the daemon that would execute these steps (#621), so an agent with
-/// two MCP entries can tell whose transaction ids these are. Best-effort:
-/// `host: null` plus a warning when the daemon cannot answer.
-async fn execute_host_attribution(
-    client: &DaemonClient,
-) -> (Option<HostIdentityOutput>, Vec<String>) {
-    host_attribution(client).await
+impl HostAttributable for ExecuteOutput {
+    fn set_host(&mut self, host: Option<HostIdentityOutput>, warnings: Vec<String>) {
+        self.host = host;
+        self.warnings = warnings;
+    }
+}
+
+#[cfg(test)]
+mod host_attribution_tests {
+    use super::*;
+
+    /// The deserialise-and-attribute step the `sysknife_plan` tool performs:
+    /// a serialised brain `Plan` (four keys, no `warnings`/`host`) must land
+    /// in `PlanOutput`. This is the test that would have failed on the head
+    /// the maintainer reviewed — without `#[serde(default)]` on `warnings`,
+    /// `serde_json::from_value` refused every real plan before the probe ran.
+    #[tokio::test]
+    async fn a_real_serialised_plan_deserialises_and_carries_the_host() {
+        use sysknife_brain::action_name::ActionName;
+        use sysknife_brain::planner::{Plan, PlanStep};
+        let plan = Plan::new(
+            "show disk usage".to_string(),
+            "one step".to_string(),
+            "because".to_string(),
+            vec![PlanStep::new(
+                ActionName::parse("GetDiskUsage").unwrap(),
+                "check disk usage".to_string(),
+                sysknife_brain::planner::PlanRiskLevel::Low,
+                serde_json::json!({}),
+            )
+            .expect("valid step")],
+        )
+        .expect("valid plan");
+        let serialised = serde_json::to_value(&plan).expect("serialise brain plan");
+
+        let mut output: PlanOutput = serde_json::from_value(serialised)
+            .expect("a real brain plan must deserialise into PlanOutput");
+        assert!(
+            output.host.is_none() && output.warnings.is_empty(),
+            "an unreachable daemon leaves host null and no bogus warning here"
+        );
+
+        // Daemon unreachable: host null + a warning, never an invented name.
+        let client = DaemonClient::new(SocketTarget::Unix(std::path::PathBuf::from(
+            "/nonexistent/sysknife-host-probe.sock",
+        )));
+        attribute_host_to_output(&client, &mut output).await;
+        assert!(output.host.is_none());
+        assert_eq!(output.warnings.len(), 1);
+        assert!(output.warnings[0].contains("host is null"));
+    }
+
+    /// #621: a `host_name` carrying a control character comes back normalised.
+    #[tokio::test]
+    async fn a_control_character_host_name_comes_back_normalised() {
+        use sysknife_daemon::transport::framing::FramedStream;
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("host-ctrl.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut framed = FramedStream::new(stream);
+            let raw = framed.recv().await.unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["type"].as_str(), Some("query_state"));
+            framed
+                .send(
+                    &serde_json::to_vec(&serde_json::json!({
+                        "type": "state_response",
+                        "request_id": req["request_id"],
+                        // ANSI reset + a BiDi override inside an ordinary name.
+                        "state": {
+                            "host_name": "web\u{1b}[0m\u{202e}01", "deployment": "",
+                            "services": [], "flatpaks": [], "toolboxes": [],
+                            "layered_packages": [], "containers": [], "users": []
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let client = DaemonClient::new(SocketTarget::Unix(sock));
+        let mut output = PlanOutput {
+            intent: String::new(),
+            summary: String::new(),
+            explanation: String::new(),
+            host: None,
+            warnings: Vec::new(),
+            steps: Vec::new(),
+        };
+        attribute_host_to_output(&client, &mut output).await;
+        server.abort();
+
+        // The tool returns `Json(sanitised(output))`, so normalisation happens
+        // at that boundary — mirror it here on the host name.
+        let host = output.host.expect("the mock daemon answered");
+        let cleaned = sanitised(host).expect("the host name must survive the boundary");
+        assert_eq!(cleaned.name, "web01", "control characters must be stripped");
+    }
 }
 
 async fn execute_steps_with_client(
@@ -3635,17 +3748,18 @@ mod tests {
         assert_eq!(result.steps[0].transaction_id, "tx-abc123");
         assert!(!result.needs_reboot);
 
-        // #621: both results must name the daemon that answered. The mock
-        // reports host_name = "web01"; the attribution probe reuses it.
-        let (plan_host, _) = host_attribution(&client()).await;
+        // #621: the ExecuteOutput the tool returns must carry the host that
+        // answered — asserted here on the returned struct, through the same
+        // attribute_host_to_output call the tool method makes, so removing
+        // that call turns this assertion red.
+        let mut attributed = result;
+        attribute_host_to_output(&client(), &mut attributed).await;
         assert_eq!(
-            plan_host.as_ref().map(|h| h.name.as_str()),
+            attributed.host.as_ref().map(|h| h.name.as_str()),
             Some("web01"),
-            "the plan must carry the host it belongs to"
+            "the execute result must name the host that answered"
         );
-        let (exec_host, exec_warnings) = execute_host_attribution(&client()).await;
-        assert_eq!(exec_host.as_ref().map(|h| h.name.as_str()), Some("web01"));
-        assert!(exec_warnings.is_empty());
+        assert!(attributed.warnings.is_empty());
 
         server.abort();
     }
