@@ -4288,6 +4288,97 @@ mod tests {
         );
     }
 
+    /// Answers `rpm-ostree status --json` with the next scripted checksum for
+    /// slot 0, so a test can move a different deployment into the slot between
+    /// preview and execute.
+    struct ScriptedDeploymentRunner {
+        checksums: Vec<&'static str>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl CommandRunner for ScriptedDeploymentRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, io::Error> {
+            if program == "rpm-ostree" && args == ["status", "--json"] {
+                let i = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let checksum = self.checksums.get(i).expect("unexpected rpm-ostree call");
+                return Ok(format!(
+                    r#"{{"deployments":[{{"checksum":"{checksum}"}}]}}"#
+                ));
+            }
+            Ok(String::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_a_deployment_pin_when_the_slot_changed_and_marks_it_failed() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(&dir);
+        // Deployment actions are Fedora Atomic only; do not depend on the host.
+        state.host_distro = Some(sysknife_core::distro::DistroId::FedoraSilverblue { version: 41 });
+        let audit = Arc::clone(&state.audit);
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        // Preview sees `aaa` in slot 0; by execute `bbb` has moved into it.
+        let runner: Arc<dyn CommandRunner + Send + Sync> = Arc::new(ScriptedDeploymentRunner {
+            checksums: vec!["aaa", "bbb"],
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        tokio::spawn(async move {
+            unix_connection_handler(
+                server,
+                state,
+                runner,
+                uid_caller_with(1000, CallerRole::Admin),
+            )
+            .await;
+        });
+
+        let mut framed = FramedStream::new(client);
+        framed
+            .send(
+                &serde_json::to_vec(&json!({
+                    "type": "preview",
+                    "request_id": "r1",
+                    "action_name": "PinDeployment",
+                    "params": { "index": 0 }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let resp: Value = serde_json::from_slice(&framed.recv().await.unwrap()).unwrap();
+        assert_eq!(resp["type"], "preview_response", "{resp}");
+        let txid = resp["transaction_id"].as_str().unwrap().to_string();
+        let receipt = approve_preview(&mut framed, &txid).await;
+
+        framed
+            .send(
+                &serde_json::to_vec(&json!({
+                    "type": "execute",
+                    "request_id": "r2",
+                    "transaction_id": txid,
+                    "action_name": "PinDeployment",
+                    "params": { "index": 0 },
+                    "approval_receipt": receipt
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let exec: Value = serde_json::from_slice(&framed.recv().await.unwrap()).unwrap();
+        assert_eq!(
+            exec["type"], "error_response",
+            "a moved deployment must be refused: {exec}"
+        );
+        assert_eq!(exec["category"], "stale_approval", "{exec}");
+        // The refusal consumed the approval, so the transaction must not stay
+        // `Running`.
+        let record = audit.get(&txid).await.unwrap().unwrap();
+        assert_eq!(
+            record.status,
+            JobState::Failed,
+            "refused execute left {record:?}"
+        );
+    }
+
     /// Records whether the real action executor was invoked. Lets the
     /// unchanged-set test prove the Ok branch reaches execution without running
     /// any real command, independent of the sandbox's sudo behavior.
