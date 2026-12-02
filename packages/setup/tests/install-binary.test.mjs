@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
+import { spawn } from 'node:child_process';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -27,6 +28,9 @@ const {
   isOnPath,
   stageForPrivilegedInstall,
   installBinaryIfMissing,
+  writeBinary,
+  writeBinaries,
+  restartDaemonIfActive,
 } = require('../install-binary.js');
 
 // ---------------------------------------------------------------------------
@@ -236,4 +240,132 @@ test('--no-binary uses an installed binary instead of a hardcoded path', async (
     process.env.PATH = prevPath;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Re-running setup over a binary that is executing (#563)
+// ---------------------------------------------------------------------------
+
+// The user unit is enabled with Restart=on-failure, so after any install the
+// daemon is normally running from the file the wizard is about to replace.
+// open(O_TRUNC) on a running executable fails with ETXTBSY on Linux, and the
+// wizard exits mid-upgrade. This copies process.execPath rather than /bin/sleep:
+// on hosts with the Rust coreutils /bin/sleep is a multicall binary that exits at
+// once under another name, and a test built on it passes against the unfixed code.
+test('writeBinary replaces an executable that is running', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'sk-etxtbsy-'));
+  const dest = path.join(tmp, 'sysknife-daemon');
+  let child;
+  try {
+    await fsp.copyFile(process.execPath, dest);
+    await fsp.chmod(dest, 0o755);
+    child = spawn(dest, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'ignore' });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+
+    await writeBinary(Buffer.from('new'), dest);
+
+    assert.equal((await fsp.readFile(dest)).toString(), 'new');
+    assert.equal(child.exitCode, null, 'the running process must keep running');
+    assert.equal(child.signalCode, null, 'the running process must not be signalled');
+    assert.deepEqual(await fsp.readdir(tmp), ['sysknife-daemon'], 'no .new file may remain');
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once('exit', resolve));
+      child.kill('SIGKILL');
+      await exited;
+    }
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+// A release with a new CLI and an old daemon, or the reverse, is worse than a
+// failed upgrade. The daemon destination sits under a regular file so mkdir
+// fails with ENOTDIR; a read-only directory would give EACCES instead and take
+// the sudo fallback.
+test('a failed daemon write leaves the installed CLI untouched and no .new file', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'sk-paired-'));
+  const cliDest = path.join(tmp, 'bin', 'sysknife');
+  const blocker = path.join(tmp, 'blocker');
+  const daemonDest = path.join(blocker, 'bin', 'sysknife-daemon');
+  try {
+    await fsp.mkdir(path.dirname(cliDest));
+    await fsp.writeFile(cliDest, 'old-cli', { mode: 0o755 });
+    await fsp.writeFile(blocker, 'not a directory');
+
+    await assert.rejects(
+      writeBinaries([
+        { data: Buffer.from('new-cli'), destPath: cliDest },
+        { data: Buffer.from('new-daemon'), destPath: daemonDest },
+      ]),
+      (e) => e.code === 'ENOTDIR',
+    );
+
+    assert.equal((await fsp.readFile(cliDest)).toString(), 'old-cli');
+    assert.deepEqual(await fsp.readdir(path.dirname(cliDest)), ['sysknife']);
+    assert.equal((await fsp.readFile(blocker)).toString(), 'not a directory');
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('writeBinaries installs both files at 0755 under a strict umask and replaces a stale .new', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'sk-pair-ok-'));
+  const cliDest = path.join(tmp, 'sysknife');
+  const daemonDest = path.join(tmp, 'sysknife-daemon');
+  const previousUmask = process.umask(0o077);
+  try {
+    await fsp.writeFile(cliDest, 'old-cli', { mode: 0o755 });
+    await fsp.writeFile(`${cliDest}.new`, 'stale', { mode: 0o600 });
+
+    await writeBinaries([
+      { data: Buffer.from('new-cli'), destPath: cliDest },
+      { data: Buffer.from('new-daemon'), destPath: daemonDest },
+    ]);
+
+    assert.equal((await fsp.readFile(cliDest)).toString(), 'new-cli');
+    assert.equal((await fsp.readFile(daemonDest)).toString(), 'new-daemon');
+    assert.equal((await fsp.stat(cliDest)).mode & 0o777, 0o755);
+    assert.equal((await fsp.stat(daemonDest)).mode & 0o777, 0o755);
+    assert.deepEqual((await fsp.readdir(tmp)).sort(), ['sysknife', 'sysknife-daemon']);
+  } finally {
+    process.umask(previousUmask);
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+// The replaced daemon file is only a new inode: the running process keeps the
+// old code until the unit restarts, so the wizard restarts an active user unit
+// and says so when it cannot.
+test('restartDaemonIfActive restarts an active user unit without a shell', () => {
+  const calls = [];
+  const run = (cmd, args) => {
+    calls.push([cmd, ...args]);
+    return { status: 0 };
+  };
+  assert.equal(restartDaemonIfActive(run), 'restarted');
+  assert.deepEqual(calls, [
+    ['systemctl', '--user', 'is-active', '--quiet', 'sysknife-daemon'],
+    ['systemctl', '--user', 'restart', 'sysknife-daemon'],
+  ]);
+});
+
+test('restartDaemonIfActive leaves an inactive or unavailable unit alone', () => {
+  const calls = [];
+  const inactive = (cmd, args) => {
+    calls.push(args);
+    return { status: 3 };
+  };
+  assert.equal(restartDaemonIfActive(inactive), 'inactive');
+  assert.equal(calls.length, 1, 'an inactive unit must not be restarted');
+
+  const missing = () => ({ status: null, error: Object.assign(new Error('spawn systemctl ENOENT'), { code: 'ENOENT' }) });
+  assert.equal(restartDaemonIfActive(missing), 'inactive');
+});
+
+test('restartDaemonIfActive reports a failed restart instead of throwing', () => {
+  const run = (cmd, args) => ({ status: args.includes('restart') ? 1 : 0 });
+  assert.equal(restartDaemonIfActive(run), 'failed');
 });
