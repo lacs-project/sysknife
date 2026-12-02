@@ -25,7 +25,7 @@ const fsp          = require('node:fs/promises');
 const fs           = require('node:fs');
 const path         = require('node:path');
 const os           = require('node:os');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -479,38 +479,137 @@ async function stageForPrivilegedInstall(data) {
 }
 
 /**
- * Write `data` to `destPath` as an executable file (mode 0o755).
- * Creates the destination directory if needed.
- * If `destPath` is under /usr/local/bin or another root-owned directory,
- * falls back to writing via `sudo install -o root -g root -m 755`.
+ * Stage `data` beside `destPath` as `destPath.new` (mode 0o755) without touching
+ * `destPath`, and return the two steps that finish or abandon the install.
+ *
+ * Writing straight to `destPath` opens it with O_TRUNC, which Linux refuses with
+ * ETXTBSY while the file is executing, and the user daemon normally is. Renaming
+ * a finished file over it is allowed: the running process keeps the old inode.
+ *
+ * If the directory is not writable (EACCES/EPERM), the payload is staged in a
+ * private temp directory instead and `commit` runs `sudo install`, which
+ * replaces the destination rather than truncating it.
+ *
+ * @param {Buffer} data
+ * @param {string} destPath  absolute path
+ * @returns {Promise<{ commit: () => Promise<void>, discard: () => Promise<void> }>}
+ */
+async function stageBinary(data, destPath) {
+  const tmpPath = `${destPath}.new`;
+  const removeTmp = () => fsp.rm(tmpPath, { force: true }).catch(() => {});
+
+  try {
+    await fsp.mkdir(path.dirname(destPath), { recursive: true });
+    // A leftover from an interrupted run, or a file someone planted at the
+    // predictable name, must not be written through: remove it, then create
+    // exclusively.
+    await fsp.rm(tmpPath, { force: true });
+    await fsp.writeFile(tmpPath, data, { mode: 0o755, flag: 'wx' });
+    // The mode passed to open() is masked by the umask; set it outright.
+    await fsp.chmod(tmpPath, 0o755);
+  } catch (e) {
+    await removeTmp();
+    if (e.code !== 'EACCES' && e.code !== 'EPERM') throw e;
+
+    step(`Writing to ${destPath} requires elevated privileges, sudo may prompt.`);
+    const staged = await stageForPrivilegedInstall(data);
+    const discard = () => fsp.rm(staged.dir, { recursive: true, force: true });
+    return {
+      commit: async () => {
+        try {
+          execFileSync(
+            'sudo',
+            ['install', '-o', 'root', '-g', 'root', '-m', '755', staged.file, destPath],
+            { stdio: 'inherit' }
+          );
+        } finally {
+          await discard();
+        }
+      },
+      discard,
+    };
+  }
+
+  return {
+    commit: () => fsp.rename(tmpPath, destPath),
+    discard: removeTmp,
+  };
+}
+
+/**
+ * Write `data` to `destPath` as an executable file (mode 0o755), replacing a
+ * running executable safely. Creates the destination directory if needed.
  *
  * @param {Buffer} data
  * @param {string} destPath  absolute path
  */
 async function writeBinary(data, destPath) {
-  const dir = path.dirname(destPath);
-
+  const staged = await stageBinary(data, destPath);
   try {
-    await fsp.mkdir(dir, { recursive: true });
-    await fsp.writeFile(destPath, data, { mode: 0o755 });
+    await staged.commit();
   } catch (e) {
-    if (e.code === 'EACCES' || e.code === 'EPERM') {
-      // Attempt sudo install fallback
-      step(`Writing to ${destPath} requires elevated privileges — sudo may prompt.`);
-      const staged = await stageForPrivilegedInstall(data);
-      try {
-        execFileSync(
-          'sudo',
-          ['install', '-o', 'root', '-g', 'root', '-m', '755', staged.file, destPath],
-          { stdio: 'inherit' }
-        );
-      } finally {
-        await fsp.rm(staged.dir, { recursive: true, force: true });
-      }
-    } else {
-      throw e;
-    }
+    await staged.discard();
+    throw e;
   }
+}
+
+/**
+ * Install several binaries as one step: every file is staged before any is
+ * renamed into place, so a failure while staging leaves every installed file as
+ * it was and never mixes releases. Nothing staged is left behind on error.
+ *
+ * A failure during the renames themselves (not expected once staging has
+ * succeeded in the same directory) or during a `sudo install` can still leave
+ * earlier files replaced.
+ *
+ * @param {{ data: Buffer, destPath: string }[]} files
+ */
+async function writeBinaries(files) {
+  const staged = [];
+  try {
+    for (const { data, destPath } of files) {
+      staged.push(await stageBinary(data, destPath));
+    }
+    for (const s of staged) {
+      await s.commit();
+    }
+  } catch (e) {
+    for (const s of staged) {
+      await s.discard();
+    }
+    throw e;
+  }
+}
+
+/**
+ * Restart the sysknife-daemon user unit when it is running, so it executes the
+ * binary that was just installed. Replacing the file does not touch the running
+ * process, which keeps the old code until it restarts.
+ *
+ * No shell is involved. An inactive unit, a missing systemctl or a host without
+ * a user manager all read as "not running here" and print nothing.
+ *
+ * @param {Function} [runCommand]  spawnSync-compatible, injectable for tests
+ * @returns {'restarted' | 'inactive' | 'failed'}
+ */
+function restartDaemonIfActive(runCommand = spawnSync) {
+  const active = runCommand(
+    'systemctl', ['--user', 'is-active', '--quiet', 'sysknife-daemon'],
+    { stdio: 'ignore', timeout: 10_000 }
+  );
+  if (active.error || active.status !== 0) return 'inactive';
+
+  const restarted = runCommand(
+    'systemctl', ['--user', 'restart', 'sysknife-daemon'],
+    { stdio: 'inherit', timeout: 30_000 }
+  );
+  if (!restarted.error && restarted.status === 0) {
+    ok('Restarted sysknife-daemon so it runs the new binary');
+    return 'restarted';
+  }
+  warn('sysknife-daemon is still running the previous binary.');
+  step('Restart it with:  systemctl --user restart sysknife-daemon');
+  return 'failed';
 }
 
 // ---------------------------------------------------------------------------
@@ -752,14 +851,18 @@ async function installBinaryIfMissing(opts) {
   const daemonDest = path.join(installDir, 'sysknife-daemon');
 
   try {
-    await writeBinary(cliBuf,    cliDest);
+    await writeBinaries([
+      { data: cliBuf,    destPath: cliDest },
+      { data: daemonBuf, destPath: daemonDest },
+    ]);
     ok(`Installed ${cliDest}`);
-    await writeBinary(daemonBuf, daemonDest);
     ok(`Installed ${daemonDest}`);
   } catch (e) {
     err(`Install failed: ${e.message}`);
     process.exit(1);
   }
+
+  restartDaemonIfActive();
 
   if (!isOnPath(installDir)) {
     printAddToPathAdvice(installDir);
@@ -777,6 +880,9 @@ module.exports = {
   pinLookup,
   isOnPath,
   stageForPrivilegedInstall,
+  writeBinary,
+  writeBinaries,
+  restartDaemonIfActive,
   fetchLatestRelease,
   GITHUB_JSON_ACCEPT,
   ASSET_ACCEPT,
