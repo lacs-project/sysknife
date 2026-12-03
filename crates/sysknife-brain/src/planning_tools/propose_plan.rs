@@ -1089,7 +1089,7 @@ fn parameter_description(offered_actions: &HashSet<&str>, family: Option<&'stati
 ///
 /// The filter is not a nicety. `prompt.rs` renders per-distro prose and a test
 /// asserts the Debian prompt names no Fedora action, but this schema used to
-/// hand every host all 189 actions regardless — so the model could pick a
+/// hand every host every action in the catalogue regardless — so the model could pick a
 /// `firewall-cmd` or `toolbox` action on Ubuntu having never seen it in the
 /// prompt, and did, in two live VM stories. Prose cannot fix that; only not
 /// offering the action can.
@@ -1845,7 +1845,7 @@ mod tests {
     //
     // `prompt.rs` isolates the per-distro *prose* (a passing test asserts the
     // Debian prompt names no Fedora action), but the tool schema sitting beside
-    // it offered all 189 actions to every host. Two Ubuntu VM story failures
+    // it offered every catalogued action to every host. Two Ubuntu VM story failures
     // came from exactly that gap: the model answered "show the current firewall
     // rules" with `GetFirewallState` (`firewall-cmd`, absent on Ubuntu) and
     // "what development containers do I have" with `ListToolboxes` (`toolbox`,
