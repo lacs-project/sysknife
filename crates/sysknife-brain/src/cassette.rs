@@ -16,8 +16,8 @@
 //! is not evidence about that model.
 //!
 //! Only the key and the output are stored. The prompt is folded into the hash and
-//! not written verbatim — the system prompt alone is ~39 KB, so storing it per
-//! entry would dwarf the outputs. The cost is that a cassette is not a readable
+//! not written verbatim — the system prompt alone runs to tens of kilobytes, so
+//! storing it per entry would dwarf the outputs. The cost is that a cassette is not a readable
 //! transcript; `meta.system_prompt_sha256` is the mitigation, so a wall of misses
 //! can say "the prompt changed" instead of leaving the reader guessing.
 //!
