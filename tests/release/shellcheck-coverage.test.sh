@@ -31,7 +31,7 @@ while IFS= read -r -d '' file; do
     is_shell=false
     if [[ "$file" == *.sh ]]; then
         is_shell=true
-    elif [[ "$first" == '#!'* && ("$first" == *bash* || "$first" == */sh) ]]; then
+    elif [[ "$first" =~ ^#![[:space:]]*(.*/)?(env[[:space:]]+)?(sh|bash|dash)([[:space:]]|$) ]]; then
         is_shell=true
     fi
     "$is_shell" || continue
@@ -43,6 +43,22 @@ done <"$tmp/tracked"
 ((${#missing[@]} == 0)) || fail "tracked shell files missing from ShellCheck scan: ${missing[*]}"
 [[ -n "${scanned_set[.githooks/pre-commit]:-}" ]] || fail '.githooks/pre-commit is not ShellCheck-covered'
 [[ -n "${scanned_set[.githooks/pre-push]:-}" ]] || fail '.githooks/pre-push is not ShellCheck-covered'
+
+fixture_root="tests/release/fixtures/shellcheck-shebangs"
+scripts/shellcheck-files.sh "$fixture_root" >"$tmp/fixture-scan" || fail 'shebang fixture root could not be scanned'
+mapfile -d '' fixture_scanned <"$tmp/fixture-scan"
+expected_fixture_files=(
+    "$fixture_root/bash-options"
+    "$fixture_root/dash"
+    "$fixture_root/env-bash"
+    "$fixture_root/env-sh"
+    "$fixture_root/sh-options"
+    "$fixture_root/sh-plain"
+)
+expected_fixture_list="$(printf '%s\n' "${expected_fixture_files[@]}" | LC_ALL=C sort)"
+actual_fixture_list="$(printf '%s\n' "${fixture_scanned[@]}" | LC_ALL=C sort)"
+[[ "$actual_fixture_list" == "$expected_fixture_list" ]] ||
+    fail "shebang fixture scan mismatch: $(printf '%s ' "${fixture_scanned[@]}")"
 
 scripts/shellcheck-files.sh --print-roots >"$tmp/roots"
 roots_seen=0

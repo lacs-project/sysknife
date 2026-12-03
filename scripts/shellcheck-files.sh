@@ -21,6 +21,20 @@ for root in "${roots[@]}"; do
     }
 done
 
+is_shell_shebang() {
+    [[ "$1" == '#!'* ]] || return 1
+    local line=${1:2} interp
+    local -a words
+    read -r -a words <<<"$line"
+    ((${#words[@]} > 0)) || return 1
+    interp=${words[0]##*/}
+    if [[ "$interp" == env ]]; then
+        ((${#words[@]} > 1)) || return 1
+        interp=${words[1]##*/}
+    fi
+    [[ "$interp" == sh || "$interp" == bash || "$interp" == dash ]]
+}
+
 all_files="$(mktemp)"
 trap 'rm -f "$all_files"' EXIT
 find "${roots[@]}" -type f -print0 >"$all_files"
@@ -29,7 +43,7 @@ files=()
 while IFS= read -r -d '' file; do
     first=''
     IFS= read -r first <"$file" || true
-    if [[ "$first" == '#!'* && ("$first" == *bash* || "$first" == */sh) ]]; then
+    if is_shell_shebang "$first"; then
         files+=("$file")
     fi
 done <"$all_files"
