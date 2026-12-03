@@ -999,15 +999,10 @@ impl SysknifeMcpServer {
         Parameters(PlanInput { intent }): Parameters<PlanInput>,
     ) -> Result<Json<PlanOutput>, ErrorData> {
         let value = plan_intent_inner(&intent).await.map_err(tool_error)?;
-        let mut output: PlanOutput = serde_json::from_value(value)
-            .map_err(|e| tool_error(format!("output deserialization error: {e}")))?;
         let client = DaemonClient::new(resolve_socket_target());
-        self.enrich(&mut output, &client)
+        let output = plan_and_attribute(value, client)
             .await
             .map_err(tool_error)?;
-        // One extra probe: name the host this plan belongs to (#621). A
-        // transaction id is only valid on the daemon that minted it.
-        attribute_host_to_output(&client, &mut output).await;
         Ok(Json(sanitised(output).map_err(tool_error)?))
     }
 
@@ -1376,6 +1371,37 @@ impl HostAttributable for ExecuteOutput {
     }
 }
 
+/// The `sysknife_execute` tool body, minus the HTTP/JSON frame: execution and
+/// attribution share one client. Tests call this helper directly with a mock
+/// daemon's client, so deleting the attribution line inside it turns the
+/// socket test's `result.host` assertion red.
+async fn execute_and_attribute(
+    client: DaemonClient,
+    steps: Vec<StepRequest>,
+    unattended: Option<UnattendedMcp>,
+) -> Result<ExecuteOutput, String> {
+    let mut output = execute_steps_with_client(client.clone(), steps, unattended).await?;
+    attribute_host_to_output(&client, &mut output).await;
+    Ok(output)
+}
+
+/// The `sysknife_plan` tool body, minus the HTTP/JSON frame: the brain's
+/// serialised `Value` through `from_value`, command enrichment, then
+/// attribution — all on one client. Tests call this helper directly, so
+/// deleting its attribution line turns the plan-side host assertion red.
+async fn plan_and_attribute(
+    value: serde_json::Value,
+    client: DaemonClient,
+) -> Result<PlanOutput, String> {
+    let mut output: PlanOutput =
+        serde_json::from_value(value).map_err(|e| format!("output deserialization error: {e}"))?;
+    enrich_with_commands(&mut output, &client).await?;
+    // One extra probe: name the host this plan belongs to (#621). A
+    // transaction id is only valid on the daemon that minted it.
+    attribute_host_to_output(&client, &mut output).await;
+    Ok(output)
+}
+
 #[cfg(test)]
 mod host_attribution_tests {
     use super::*;
@@ -1426,7 +1452,6 @@ mod host_attribution_tests {
     async fn a_control_character_host_name_comes_back_normalised() {
         use sysknife_daemon::transport::framing::FramedStream;
         use tokio::net::UnixListener;
-
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("host-ctrl.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -3730,7 +3755,10 @@ mod tests {
         );
 
         // Interlock: a rejected receipt is a failed step, never a success.
-        let result = execute_steps_with_client(
+        // Runs through the same helper the `sysknife_execute` tool calls, so
+        // deleting the attribution line inside that helper turns the
+        // `result.host` assertion below red (the tool-path mutant).
+        let result = execute_and_attribute(
             client(),
             vec![StepRequest {
                 transaction_id: "tx-abc123".to_string(),
@@ -3749,17 +3777,13 @@ mod tests {
         assert!(!result.needs_reboot);
 
         // #621: the ExecuteOutput the tool returns must carry the host that
-        // answered — asserted here on the returned struct, through the same
-        // attribute_host_to_output call the tool method makes, so removing
-        // that call turns this assertion red.
-        let mut attributed = result;
-        attribute_host_to_output(&client(), &mut attributed).await;
+        // answered.
         assert_eq!(
-            attributed.host.as_ref().map(|h| h.name.as_str()),
+            result.host.as_ref().map(|h| h.name.as_str()),
             Some("web01"),
             "the execute result must name the host that answered"
         );
-        assert!(attributed.warnings.is_empty());
+        assert!(result.warnings.is_empty());
 
         server.abort();
     }
