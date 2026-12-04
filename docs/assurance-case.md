@@ -93,9 +93,9 @@ commitment in constant time
 (`crates/sysknife-daemon/src/transactions.rs`, the `ct_eq` on the receipt
 digest), and one database transaction verifies it, marks it consumed and moves
 the transaction to running, so a second or concurrent execute gets
-`stale_approval`. Unattended execution needs both `--dangerously-skip-approval`
-and `SYSKNIFE_I_ACCEPT_UNATTENDED_ROOT=1`, and the signed record says no human
-approved.
+`stale_approval`. Unattended execution, on the CLI and on `sysknife mcp-server`,
+needs both `--dangerously-skip-approval` and `SYSKNIFE_I_ACCEPT_UNATTENDED_ROOT=1`,
+and the signed record says no human approved.
 
 Tests: `crates/sysknife-daemon/src/transactions.rs::approved_receipt_is_required_and_consumed_once`,
 `crates/sysknife-daemon/src/audit_chain.rs::approval_receipt_framing_is_injective`.

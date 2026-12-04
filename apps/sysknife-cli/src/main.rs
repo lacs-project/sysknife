@@ -5,6 +5,7 @@ mod distro_routing;
 mod error;
 mod fleet;
 mod mcp_server;
+mod mcp_unattended;
 mod operator_text;
 mod render;
 mod runner;
@@ -155,7 +156,14 @@ async fn dispatch(
         }
 
         // --- sysknife mcp-server ---
-        Some(Command::McpServer) => mcp_server::run_mcp_server().await,
+        Some(Command::McpServer) => {
+            let unattended = crate::mcp_unattended::UnattendedMcp::from_flags(
+                &consent,
+                cli.yes,
+                cli.max_risk.map(crate::approval::MaxRisk::from),
+            )?;
+            mcp_server::run_mcp_server(unattended).await
+        }
 
         // --- sysknife audit verify ---
         Some(Command::Audit { command }) => match command {
