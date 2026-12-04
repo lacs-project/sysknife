@@ -527,3 +527,7 @@ The [LACS specification](https://github.com/lacs-project/specification) is
   ·
   Issues, ideas, war stories — <a href="https://github.com/lacs-project/sysknife/discussions">come say hi</a>.
 </p>
+
+<p align="center">
+  To cite this project: Rotariu, V. (2026). <em>SysKnife</em> [Computer software]. <a href="https://github.com/lacs-project/sysknife">https://github.com/lacs-project/sysknife</a>
+</p>
