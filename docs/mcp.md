@@ -269,8 +269,9 @@ mode on or raises the ceiling, and nothing a tool returns can either.
    `approval_receipt`. The unattended server's schema makes that field optional
    and its tool descriptions say so; the schema of a server started the usual
    way still requires it.
-3. For each step without a receipt, the server checks its own ledger and asks
-   the daemon for its record of the transaction. It approves only if all of
+3. For each step without a receipt, the server checks its own ledger first and
+   asks the daemon about the transaction only when the ledger holds it, so it
+   never reads the record of a transaction it did not plan. It approves only if all of
    these hold: this server process returned the transaction from
    `sysknife_plan`, with the action and params the step now carries; the
    recorded action is the one the step names; the recorded preview carries the

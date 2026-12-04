@@ -146,6 +146,24 @@ impl UnattendedMcp {
             .expect("`yes` is always true for an unattended policy")
     }
 
+    /// The refusal for a transaction this server never returned from
+    /// `sysknife_plan`, or `None` when it did.
+    ///
+    /// Checked before the daemon is asked anything: the ledger is the server's
+    /// own record, so a transaction missing from it needs no daemon answer, and a
+    /// record this server did not plan is none of its business to read.
+    pub fn not_planned(&self, tx: &str) -> Option<String> {
+        (!self.planned().contains_key(tx)).then(|| Self::not_planned_message(tx))
+    }
+
+    fn not_planned_message(tx: &str) -> String {
+        format!(
+            "{tx}: this server did not plan this transaction. Take the step from a fresh \
+             sysknife_plan call, or approve it by hand with `sysknife approve {tx}` and \
+             pass the receipt."
+        )
+    }
+
     /// Why this server must not approve `details` for the step `expected_action`
     /// with `params`, or `None` when it may.
     pub fn refusal(
@@ -156,13 +174,7 @@ impl UnattendedMcp {
     ) -> Option<String> {
         let tx = &details.transaction_id;
         match self.planned().get(tx.as_str()) {
-            None => {
-                return Some(format!(
-                    "{tx}: this server did not plan this transaction. Take the step from a fresh \
-                     sysknife_plan call, or approve it by hand with `sysknife approve {tx}` and \
-                     pass the receipt."
-                ));
-            }
+            None => return Some(Self::not_planned_message(tx.as_str())),
             Some(planned)
                 if planned.action_name != expected_action || &planned.params != params =>
             {

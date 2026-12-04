@@ -735,10 +735,10 @@ fn an_unattended_server_refuses_a_declared_step_it_never_planned_over_stdio() {
     );
     assert!(text.contains("did not plan"), "{reply}");
     assert!(text.contains("sysknife approve"), "{reply}");
-    assert_eq!(
-        daemon.workflow_requests(),
-        ["approval_details"],
-        "the server read the record and approved nothing"
+    assert!(
+        daemon.workflow_requests().is_empty(),
+        "the server asked the daemon nothing about a step it never planned: {:?}",
+        daemon.workflow_requests()
     );
 }
 
