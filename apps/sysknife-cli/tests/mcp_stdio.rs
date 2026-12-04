@@ -691,8 +691,14 @@ fn execute_requires_receipt(listed: &serde_json::Value) -> bool {
     required(&execute["inputSchema"]).expect("the step schema is present")
 }
 
+/// Planning needs a language model, so this test cannot plan. It sends a step
+/// the daemon holds with the unattended declaration, as a command-line run or a
+/// plan that failed part-way would leave behind, and checks the server refuses
+/// it: only a step this server returned from `sysknife_plan` is approvable. The
+/// approving path itself, plan then execute through one server, is covered in
+/// `mcp_server::unattended_tests` against a fake daemon.
 #[test]
-fn an_unattended_server_executes_a_step_with_no_receipt_over_stdio() {
+fn an_unattended_server_refuses_a_declared_step_it_never_planned_over_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
     let daemon = RecordingDaemon::start(&socket, "low");
@@ -722,15 +728,17 @@ fn an_unattended_server_executes_a_step_with_no_receipt_over_stdio() {
 
     server.send(&execute_without_receipt());
     let reply = server.recv_response();
-    assert!(reply.get("error").is_none(), "{reply}");
-    let result = &reply["result"];
-    assert_ne!(result["isError"], true, "{reply}");
-    let steps = result["structuredContent"]["steps"].as_array().unwrap();
-    assert_eq!(steps[0]["status"], "succeeded", "{reply}");
+    let text = reply.to_string();
+    assert!(
+        reply.get("error").is_some() || reply["result"]["isError"] == true,
+        "{reply}"
+    );
+    assert!(text.contains("did not plan"), "{reply}");
+    assert!(text.contains("sysknife approve"), "{reply}");
     assert_eq!(
         daemon.workflow_requests(),
-        ["approval_details", "approve", "execute"],
-        "the server read the record, minted the receipt, then executed"
+        ["approval_details"],
+        "the server read the record and approved nothing"
     );
 }
 
@@ -779,8 +787,43 @@ fn the_unattended_flag_without_yes_refuses_to_start_and_says_so() {
     assert!(stderr.contains("--yes"), "{stderr}");
     assert!(stderr.contains("--max-risk"), "{stderr}");
     assert!(
+        !stderr.contains("approval gate is OFF"),
+        "a server that refuses to start must not first announce the gate is off: {stderr}"
+    );
+    assert!(
         output.stdout.is_empty(),
         "nothing but JSON-RPC may reach stdout: {:?}",
         output.stdout
     );
+}
+
+/// The server has no dry-run mode and nobody to pause for. Accepting either
+/// flag would run the agent's steps for real while the command line said
+/// otherwise, so the server refuses to start, before it prints the banner.
+#[test]
+fn the_unattended_flag_with_dry_run_or_step_by_step_refuses_to_start() {
+    for flag in ["--dry-run", "--step-by-step"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sysknife"))
+            .args([
+                "--dangerously-skip-approval",
+                "--yes",
+                "--max-risk",
+                "high",
+                flag,
+                "mcp-server",
+            ])
+            .env("SYSKNIFE_SOCKET", "/nonexistent/sysknife-mcp-test.sock")
+            .env("SYSKNIFE_I_ACCEPT_UNATTENDED_ROOT", "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run sysknife mcp-server");
+        assert_eq!(output.status.code(), Some(1), "{flag}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(flag), "{flag}: {stderr}");
+        assert!(
+            !stderr.contains("approval gate is OFF"),
+            "{flag}: the banner printed before the refusal: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{flag}: {:?}", output.stdout);
+    }
 }

@@ -48,6 +48,7 @@ use rmcp::{
     handler::server::{
         common::schema_for_type,
         router::tool::{ToolRoute, ToolRouter},
+        tool::ToolCallContext,
         wrapper::{Json, Parameters},
     },
     model::{
@@ -105,7 +106,9 @@ use crate::runner::{
 // Mutations still need a receipt typed at a terminal the model does not sit on,
 // and that terminal path is defended by `operator_text::operator_safe`. The
 // exposure is the decision in front of it: the human decides whether to type
-// that command based on what their assistant tells them the plan does.
+// that command based on what their assistant tells them the plan does. A server
+// the operator started unattended has no such human, so text from a read-only
+// tool can steer a plan that the server then approves up to its ceiling.
 
 /// Object keys whose bytes must reach the caller unchanged.
 ///
@@ -719,12 +722,12 @@ impl SysknifeMcpServer {
 
     /// Resolve and persist a plan's steps, declaring the server's mode.
     async fn enrich(&self, output: &mut PlanOutput, client: &DaemonClient) -> Result<(), String> {
-        enrich_with_commands(output, client, self.unattended.is_some()).await
+        enrich_with_commands(output, client, self.unattended.as_ref()).await
     }
 
     /// The text of the `sysknife://about` resource.
     fn discovery_body(&self) -> String {
-        let approval = match self.unattended {
+        let approval = match &self.unattended {
             None => SYSKNIFE_DISCOVERY_APPROVAL_ATTENDED.to_owned(),
             Some(mode) => format!(
                 "Use `sysknife_plan` first for any mutation, then call `sysknife_execute` with \
@@ -761,7 +764,7 @@ impl SysknifeMcpServer {
             .into(),
         );
         self.tool_router
-            .add_route(unattended_execute_route(mode, ceiling));
+            .add_route(unattended_execute_route(ceiling));
         self.unattended = Some(mode);
         self
     }
@@ -769,10 +772,11 @@ impl SysknifeMcpServer {
 
 /// `sysknife_execute` for an unattended server: the same tool, with the
 /// receipt optional and a description that says who approves.
-fn unattended_execute_route(
-    mode: UnattendedMcp,
-    ceiling: &'static str,
-) -> ToolRoute<SysknifeMcpServer> {
+///
+/// The route reads the mode from the server it is called on, not from a copy
+/// made when the route was built, so planning and executing consult one ledger
+/// of planned steps by construction.
+fn unattended_execute_route(ceiling: &'static str) -> ToolRoute<SysknifeMcpServer> {
     let tool = Tool::new(
         "sysknife_execute",
         format!(
@@ -786,20 +790,24 @@ fn unattended_execute_route(
     )
     .with_output_schema::<ExecuteOutput>();
 
-    ToolRoute::new_dyn(tool, move |context| {
-        let arguments = serde_json::Value::Object(context.arguments.unwrap_or_default());
-        Box::pin(async move {
-            let input: UnattendedExecuteInput = serde_json::from_value(arguments)
-                .map_err(|e| tool_error(format!("invalid sysknife_execute arguments: {e}")))?;
-            let output = execute_steps_inner(input.steps, Some(mode))
-                .await
-                .map_err(tool_error)?;
-            let screened = sanitised(output).map_err(tool_error)?;
-            let value = serde_json::to_value(screened)
-                .map_err(|e| tool_error(format!("could not encode the result: {e}")))?;
-            Ok(CallToolResult::structured(value).into())
-        })
-    })
+    ToolRoute::new_dyn(
+        tool,
+        move |context: ToolCallContext<'_, SysknifeMcpServer>| {
+            let mode = context.service.unattended.clone();
+            let arguments = serde_json::Value::Object(context.arguments.unwrap_or_default());
+            Box::pin(async move {
+                let input: UnattendedExecuteInput = serde_json::from_value(arguments)
+                    .map_err(|e| tool_error(format!("invalid sysknife_execute arguments: {e}")))?;
+                let output = execute_steps_inner(input.steps, mode)
+                    .await
+                    .map_err(tool_error)?;
+                let screened = sanitised(output).map_err(tool_error)?;
+                let value = serde_json::to_value(screened)
+                    .map_err(|e| tool_error(format!("could not encode the result: {e}")))?;
+                Ok(CallToolResult::structured(value).into())
+            })
+        },
+    )
 }
 
 fn direct_action_tool_name(action_name: &str) -> String {
@@ -865,17 +873,20 @@ fn direct_read_only_tool_router(distro: Option<&DistroId>) -> ToolRouter<Sysknif
         );
         let routed_action = action_name.to_string();
 
-        router.add_route(ToolRoute::new_dyn(tool, move |context| {
-            let action_name = routed_action.clone();
-            let params = serde_json::Value::Object(context.arguments.unwrap_or_default());
-            Box::pin(async move {
-                // Already enveloped, success and error alike, by
-                // `direct_query_with_client`.
-                let output = direct_query_inner(action_name, params).await?;
+        router.add_route(ToolRoute::new_dyn(
+            tool,
+            move |context: ToolCallContext<'_, SysknifeMcpServer>| {
+                let action_name = routed_action.clone();
+                let params = serde_json::Value::Object(context.arguments.unwrap_or_default());
+                Box::pin(async move {
+                    // Already enveloped, success and error alike, by
+                    // `direct_query_with_client`.
+                    let output = direct_query_inner(action_name, params).await?;
 
-                Ok(CallToolResult::success(vec![ContentBlock::text(output)]).into())
-            })
-        }));
+                    Ok(CallToolResult::success(vec![ContentBlock::text(output)]).into())
+                })
+            },
+        ));
     }
 
     router
@@ -1176,15 +1187,19 @@ fn check_plan_steps_distro<'a>(
 /// never be presented as executable.
 ///
 /// `unattended` declares the server's mode to the daemon, which records it in
-/// the signed transaction row. It grants nothing; it is what lets
-/// `sysknife_execute` later tell a transaction planned by this server from one
-/// planned by anyone else. When the daemon does not hand the declaration back,
-/// it is older than this build and would leave an unattended run
-/// indistinguishable from an approved one, so planning fails.
+/// the signed transaction row. It grants nothing; the row it leaves is what
+/// keeps an unattended run distinguishable from a human-approved one. When the
+/// daemon does not hand the declaration back, it is older than this build and
+/// would leave the two indistinguishable, so planning fails.
+///
+/// An unattended server also remembers the steps it returns, so that
+/// `sysknife_execute` approves only what this server planned. It remembers them
+/// once every step has been previewed: a plan that fails part-way has queued
+/// transactions the agent never saw, and none of them becomes executable.
 async fn enrich_with_commands(
     output: &mut PlanOutput,
     client: &DaemonClient,
-    unattended: bool,
+    unattended: Option<&UnattendedMcp>,
 ) -> Result<(), String> {
     for step in &mut output.steps {
         let DescribeInfo { command, .. } =
@@ -1195,10 +1210,12 @@ async fn enrich_with_commands(
         step.command = command;
 
         let prepared = client
-            .preview_declaring(&step.action_name, &step.params, unattended)
+            .preview_declaring(&step.action_name, &step.params, unattended.is_some())
             .await
             .map_err(|e| format!("preview failed for {}: {e}", step.action_name))?;
-        if unattended && !crate::runner::unattended_marker_present(&prepared.preview.warnings) {
+        if unattended.is_some()
+            && !crate::runner::unattended_marker_present(&prepared.preview.warnings)
+        {
             return Err(format!(
                 "preview failed for {}: this server runs unattended, but the daemon did not record \
                  that in the preview, so the audit row would not show that no human approved. The \
@@ -1215,6 +1232,11 @@ async fn enrich_with_commands(
         // Carry the whole authoritative preview through to the plan output
         // rather than a slice of it — the agent needs it to inform the operator.
         merge_preview_into_step(step, &prepared.preview);
+    }
+    if let Some(mode) = unattended {
+        for step in &output.steps {
+            mode.record_planned(&step.transaction_id, &step.action_name, &step.params);
+        }
     }
     Ok(())
 }
@@ -1241,7 +1263,7 @@ async fn execute_steps_inner(
 /// changes nothing, instead of running three steps and stopping at the fourth.
 async fn refuse_unapprovable_steps(
     client: &DaemonClient,
-    unattended: Option<UnattendedMcp>,
+    unattended: Option<&UnattendedMcp>,
     steps: &[StepRequest],
 ) -> Result<(), String> {
     let mut refusals = Vec::new();
@@ -1256,7 +1278,7 @@ async fn refuse_unapprovable_steps(
                 .approval_details(&TransactionId::new(tx.clone()))
                 .await
             {
-                Ok(details) => mode.refusal(&step.action_name, &details),
+                Ok(details) => mode.refusal(&step.action_name, &step.params, &details),
                 Err(e) => Some(format!(
                     "{tx}: the daemon could not show its record of this transaction: {e}"
                 )),
@@ -1276,7 +1298,7 @@ async fn execute_steps_with_client(
     steps: Vec<StepRequest>,
     unattended: Option<UnattendedMcp>,
 ) -> Result<ExecuteOutput, String> {
-    refuse_unapprovable_steps(&client, unattended, &steps).await?;
+    refuse_unapprovable_steps(&client, unattended.as_ref(), &steps).await?;
 
     let mut results: Vec<StepResult> = Vec::new();
     let mut plan_needs_reboot = false;
@@ -1963,7 +1985,7 @@ fn cannot_verify_report(backend: String, reason: String) -> AuditVerifyReport {
 // ---------------------------------------------------------------------------
 
 pub async fn run_mcp_server(unattended: Option<UnattendedMcp>) -> Result<(), CliError> {
-    if let Some(mode) = unattended {
+    if let Some(mode) = &unattended {
         eprintln!(
             "sysknife: MCP server running unattended: steps up to {} risk are approved without \
              a human.",
@@ -2953,7 +2975,7 @@ mod tests {
             "/nonexistent/sysknife-unreachable.sock",
         ));
 
-        let result = enrich_with_commands(&mut output, &client, false).await;
+        let result = enrich_with_commands(&mut output, &client, None).await;
         assert!(
             result.is_err(),
             "enrich must fail closed when the daemon is unreachable"
@@ -3806,6 +3828,10 @@ mod unattended_tests {
 
     const MARKER: &str = sysknife_daemon::dispatcher::UNATTENDED_WARNING;
 
+    /// An action name for which the fake daemon refuses to preview, so a plan
+    /// can fail after an earlier step was already queued.
+    const FAILS_TO_PREVIEW: &str = "FailsToPreview";
+
     /// What the fake daemon recorded for one transaction at preview time.
     #[derive(Clone)]
     struct Recorded {
@@ -3900,6 +3926,14 @@ mod unattended_tests {
                             "request_id": req["request_id"],
                             "command": "true",
                         }),
+                        Some("preview") if req["action_name"] == FAILS_TO_PREVIEW => {
+                            serde_json::json!({
+                                "type": "error_response",
+                                "request_id": req["request_id"],
+                                "category": "validation_failure",
+                                "message": "the daemon refused this preview",
+                            })
+                        }
                         Some("preview") => serde_json::json!({
                             "type": "preview_response",
                             "request_id": req["request_id"],
@@ -3957,9 +3991,19 @@ mod unattended_tests {
     }
 
     fn mode(max_risk: Option<MaxRisk>) -> UnattendedMcp {
-        UnattendedMcp::from_flags(&UnattendedConsent::Granted, true, max_risk)
+        UnattendedMcp::from_flags(&UnattendedConsent::Granted, true, max_risk, false, false)
             .unwrap()
             .unwrap()
+    }
+
+    /// A mode that has planned `steps`, as `sysknife_plan` records them once
+    /// every step of a plan was previewed.
+    fn planned_mode(max_risk: Option<MaxRisk>, steps: &[StepRequest]) -> UnattendedMcp {
+        let mode = mode(max_risk);
+        for step in steps {
+            mode.record_planned(&step.transaction_id, &step.action_name, &step.params);
+        }
+        mode
     }
 
     fn step(tx: &str, action: &str, receipt: Option<&str>) -> StepRequest {
@@ -3985,13 +4029,11 @@ mod unattended_tests {
     #[tokio::test]
     async fn the_server_mints_the_receipt_for_a_step_it_may_approve() {
         let daemon = fake_daemon(&[("tx-1", LOW)], false);
-        let out = execute_steps_with_client(
-            daemon.client(),
-            vec![step("tx-1", "GetDiskUsage", None)],
-            Some(mode(None)),
-        )
-        .await
-        .expect("a LOW step with the declaration is within the default ceiling");
+        let steps = vec![step("tx-1", "GetDiskUsage", None)];
+        let mode = planned_mode(None, &steps);
+        let out = execute_steps_with_client(daemon.client(), steps, Some(mode))
+            .await
+            .expect("a LOW step with the declaration is within the default ceiling");
 
         assert_eq!(out.steps.len(), 1);
         assert_eq!(out.steps[0].status, "succeeded");
@@ -4010,13 +4052,11 @@ mod unattended_tests {
     #[tokio::test]
     async fn a_step_above_the_ceiling_is_refused_and_the_daemon_sees_no_approval() {
         let daemon = fake_daemon(&[("tx-1", HIGH)], false);
-        let err = execute_steps_with_client(
-            daemon.client(),
-            vec![step("tx-1", "AptRemove", None)],
-            Some(mode(Some(MaxRisk::Medium))),
-        )
-        .await
-        .expect_err("HIGH is above a medium ceiling");
+        let steps = vec![step("tx-1", "AptRemove", None)];
+        let mode = planned_mode(Some(MaxRisk::Medium), &steps);
+        let err = execute_steps_with_client(daemon.client(), steps, Some(mode))
+            .await
+            .expect_err("HIGH is above a medium ceiling");
 
         assert!(err.contains("nothing was executed"), "{err}");
         assert!(err.contains("sysknife approve tx-1"), "{err}");
@@ -4030,16 +4070,14 @@ mod unattended_tests {
     #[tokio::test]
     async fn one_refused_step_stops_the_whole_plan_before_any_step_runs() {
         let daemon = fake_daemon(&[("tx-1", LOW), ("tx-2", HIGH)], false);
-        let err = execute_steps_with_client(
-            daemon.client(),
-            vec![
-                step("tx-1", "GetDiskUsage", None),
-                step("tx-2", "AptRemove", None),
-            ],
-            Some(mode(Some(MaxRisk::Medium))),
-        )
-        .await
-        .expect_err("the second step is above the ceiling");
+        let steps = vec![
+            step("tx-1", "GetDiskUsage", None),
+            step("tx-2", "AptRemove", None),
+        ];
+        let mode = planned_mode(Some(MaxRisk::Medium), &steps);
+        let err = execute_steps_with_client(daemon.client(), steps, Some(mode))
+            .await
+            .expect_err("the second step is above the ceiling");
 
         assert!(err.contains("tx-2"), "{err}");
         assert!(
@@ -4055,13 +4093,11 @@ mod unattended_tests {
     #[tokio::test]
     async fn a_high_step_runs_when_the_operator_named_a_high_ceiling() {
         let daemon = fake_daemon(&[("tx-1", HIGH)], false);
-        let out = execute_steps_with_client(
-            daemon.client(),
-            vec![step("tx-1", "AptRemove", None)],
-            Some(mode(Some(MaxRisk::High))),
-        )
-        .await
-        .expect("--max-risk high approves HIGH");
+        let steps = vec![step("tx-1", "AptRemove", None)];
+        let mode = planned_mode(Some(MaxRisk::High), &steps);
+        let out = execute_steps_with_client(daemon.client(), steps, Some(mode))
+            .await
+            .expect("--max-risk high approves HIGH");
         assert_eq!(out.steps[0].status, "succeeded");
     }
 
@@ -4075,13 +4111,11 @@ mod unattended_tests {
             ..LOW
         };
         let daemon = fake_daemon(&[("tx-1", undeclared)], false);
-        let err = execute_steps_with_client(
-            daemon.client(),
-            vec![step("tx-1", "GetDiskUsage", None)],
-            Some(mode(Some(MaxRisk::High))),
-        )
-        .await
-        .expect_err("no declaration, no auto-approval");
+        let steps = vec![step("tx-1", "GetDiskUsage", None)];
+        let mode = planned_mode(Some(MaxRisk::High), &steps);
+        let err = execute_steps_with_client(daemon.client(), steps, Some(mode))
+            .await
+            .expect_err("no declaration, no auto-approval");
 
         assert!(
             err.contains("not previewed by an unattended server"),
@@ -4096,13 +4130,11 @@ mod unattended_tests {
     #[tokio::test]
     async fn a_step_that_names_a_different_action_than_the_daemon_recorded_is_refused() {
         let daemon = fake_daemon(&[("tx-1", HIGH)], false);
-        let err = execute_steps_with_client(
-            daemon.client(),
-            vec![step("tx-1", "GetDiskUsage", None)],
-            Some(mode(Some(MaxRisk::High))),
-        )
-        .await
-        .expect_err("the record says AptRemove");
+        let steps = vec![step("tx-1", "GetDiskUsage", None)];
+        let mode = planned_mode(Some(MaxRisk::High), &steps);
+        let err = execute_steps_with_client(daemon.client(), steps, Some(mode))
+            .await
+            .expect_err("the record says AptRemove");
         assert!(
             err.contains("AptRemove") && err.contains("GetDiskUsage"),
             "{err}"
@@ -4116,13 +4148,11 @@ mod unattended_tests {
     #[tokio::test]
     async fn a_step_the_daemon_has_no_record_of_is_refused() {
         let daemon = fake_daemon(&[], false);
-        let err = execute_steps_with_client(
-            daemon.client(),
-            vec![step("tx-unknown", "GetDiskUsage", None)],
-            Some(mode(Some(MaxRisk::High))),
-        )
-        .await
-        .expect_err("no record, no approval");
+        let steps = vec![step("tx-unknown", "GetDiskUsage", None)];
+        let mode = planned_mode(Some(MaxRisk::High), &steps);
+        let err = execute_steps_with_client(daemon.client(), steps, Some(mode))
+            .await
+            .expect_err("no record, no approval");
 
         assert!(err.contains("could not show its record"), "{err}");
         assert!(err.contains("tx-unknown"), "{err}");
@@ -4195,10 +4225,12 @@ mod unattended_tests {
             }
         });
 
+        let steps = vec![step("tx-1", "GetDiskUsage", None)];
+        let mode = planned_mode(None, &steps);
         let out = execute_steps_with_client(
             DaemonClient::new(SocketTarget::Unix(sock)),
-            vec![step("tx-1", "GetDiskUsage", None)],
-            Some(mode(None)),
+            steps,
+            Some(mode),
         )
         .await
         .expect("a failed approval stays in the result list");
@@ -4286,6 +4318,121 @@ mod unattended_tests {
             .await
             .expect_err("the declaration did not come back");
         assert!(err.contains("older than this CLI"), "{err}");
+    }
+
+    // ---- the ledger of planned steps -------------------------------------
+
+    /// What `sysknife_plan` hands the agent is what `sysknife_execute` accepts,
+    /// through the one ledger the plan and the execute route share.
+    #[tokio::test]
+    async fn a_plan_made_by_this_server_executes_through_the_same_server() {
+        let daemon = fake_daemon(&[("tx-planned", LOW)], false);
+        let server = SysknifeMcpServer::for_distro(None).with_unattended(mode(None));
+        let mut plan = one_step_plan();
+        server.enrich(&mut plan, &daemon.client()).await.unwrap();
+
+        let planned = &plan.steps[0];
+        let step = StepRequest {
+            transaction_id: planned.transaction_id.clone(),
+            action_name: planned.action_name.clone(),
+            params: planned.params.clone(),
+            approval_receipt: None,
+        };
+        let out = execute_steps_with_client(daemon.client(), vec![step], server.unattended.clone())
+            .await
+            .expect("the server approves what it planned");
+        assert_eq!(out.steps[0].status, "succeeded");
+    }
+
+    /// `sysknife_query_history` lists queued transactions to anyone, and one
+    /// left by a command-line run carries the declaration. The server must not
+    /// approve a step it never showed the agent.
+    #[tokio::test]
+    async fn a_declared_transaction_this_server_never_planned_is_not_approved() {
+        let daemon = fake_daemon(&[("tx-1", LOW)], false);
+        let err = execute_steps_with_client(
+            daemon.client(),
+            vec![step("tx-1", "GetDiskUsage", None)],
+            Some(mode(Some(MaxRisk::High))),
+        )
+        .await
+        .expect_err("the daemon's record is declared, but this server did not plan it");
+
+        assert!(err.contains("did not plan"), "{err}");
+        assert_eq!(daemon.types(), ["approval_details"]);
+    }
+
+    /// A plan that fails at its second step has queued the first at the
+    /// daemon. The agent never received it, so it must stay unexecutable.
+    #[tokio::test]
+    async fn a_plan_that_fails_part_way_leaves_none_of_its_steps_approvable() {
+        let daemon = fake_daemon(&[("tx-planned", LOW)], false);
+        let server = SysknifeMcpServer::for_distro(None).with_unattended(mode(None));
+        let mut plan = one_step_plan();
+        plan.steps.push(PlanStepOutput {
+            action_name: FAILS_TO_PREVIEW.into(),
+            params: serde_json::json!({}),
+            ..PlanStepOutput::default()
+        });
+        let planning = server
+            .enrich(&mut plan, &daemon.client())
+            .await
+            .expect_err("the second step cannot be previewed");
+        assert!(planning.contains("preview failed for"), "{planning}");
+
+        let err = execute_steps_with_client(
+            daemon.client(),
+            vec![step("tx-planned", "GetDiskUsage", None)],
+            server.unattended.clone(),
+        )
+        .await
+        .expect_err("the first step was queued but never returned to the agent");
+        assert!(err.contains("did not plan"), "{err}");
+        assert!(
+            !daemon
+                .types()
+                .iter()
+                .any(|t| t == "approve" || t == "execute"),
+            "{:?}",
+            daemon.types()
+        );
+    }
+
+    /// The daemon binds the parameters too, but it checks them only when a
+    /// step runs, so a mismatch in the last step would stop a plan after the
+    /// first three had run. The ledger lets the pre-check catch it.
+    #[tokio::test]
+    async fn a_step_with_other_params_than_planned_stops_the_whole_plan_before_any_step_runs() {
+        let daemon = fake_daemon(&[("tx-1", LOW), ("tx-2", LOW)], false);
+        let planned = vec![
+            step("tx-1", "GetDiskUsage", None),
+            step("tx-2", "GetDiskUsage", None),
+        ];
+        let mode = planned_mode(Some(MaxRisk::High), &planned);
+        let altered = vec![
+            step("tx-1", "GetDiskUsage", None),
+            StepRequest {
+                params: serde_json::json!({ "path": "/etc" }),
+                ..step("tx-2", "GetDiskUsage", None)
+            },
+        ];
+        let err = execute_steps_with_client(daemon.client(), altered, Some(mode))
+            .await
+            .expect_err("the second step differs from the plan");
+
+        assert!(err.contains("tx-2"), "{err}");
+        assert!(
+            err.contains("differs from what sysknife_plan returned"),
+            "{err}"
+        );
+        assert!(
+            !daemon
+                .types()
+                .iter()
+                .any(|t| t == "approve" || t == "execute"),
+            "the first step ran although the plan was refused: {:?}",
+            daemon.types()
+        );
     }
 
     // ---- what the agent is told ------------------------------------------

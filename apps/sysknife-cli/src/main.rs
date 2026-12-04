@@ -102,6 +102,24 @@ async fn run(cli: Cli, socket: crate::client::SocketTarget) {
     }
 }
 
+/// The unattended mode `sysknife mcp-server` was asked for, or `None` for every
+/// other subcommand and for an attended server.
+fn mcp_unattended_mode(
+    cli: &Cli,
+    consent: &crate::cli::UnattendedConsent,
+) -> Result<Option<crate::mcp_unattended::UnattendedMcp>, crate::error::CliError> {
+    if !matches!(cli.command, Some(Command::McpServer)) {
+        return Ok(None);
+    }
+    crate::mcp_unattended::UnattendedMcp::from_flags(
+        consent,
+        cli.yes,
+        cli.max_risk.map(crate::approval::MaxRisk::from),
+        cli.dry_run,
+        cli.step_by_step,
+    )
+}
+
 async fn dispatch(
     cli: &Cli,
     socket: crate::client::SocketTarget,
@@ -115,6 +133,9 @@ async fn dispatch(
     if let Some(refusal) = consent.refusal() {
         return Err(crate::error::CliError::UnattendedConsentMissing(refusal));
     }
+    // The mcp-server flags are resolved before the banner: a server that is
+    // about to refuse to start must not first announce that the gate is off.
+    let mcp_mode = mcp_unattended_mode(cli, &consent)?;
     // --dry-run executes nothing, so the banner would be theatre. Everything
     // else, including the read-only subcommands, gets it: the point is that a
     // run in this mode is never quiet.
@@ -156,14 +177,7 @@ async fn dispatch(
         }
 
         // --- sysknife mcp-server ---
-        Some(Command::McpServer) => {
-            let unattended = crate::mcp_unattended::UnattendedMcp::from_flags(
-                &consent,
-                cli.yes,
-                cli.max_risk.map(crate::approval::MaxRisk::from),
-            )?;
-            mcp_server::run_mcp_server(unattended).await
-        }
+        Some(Command::McpServer) => mcp_server::run_mcp_server(mcp_mode).await,
 
         // --- sysknife audit verify ---
         Some(Command::Audit { command }) => match command {

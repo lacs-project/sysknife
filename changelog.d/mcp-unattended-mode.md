@@ -7,5 +7,6 @@ Added
   refuses the whole call before anything runs if one step is above the ceiling
   or was not planned by this server. Before this the flag printed "the approval
   gate is OFF" and the MCP server still demanded a receipt for every step. The
-  mode needs both keys and `--yes`; without them the server behaves as before
+  mode needs both keys and `--yes`, and it refuses `--dry-run` and
+  `--step-by-step`; without the keys the server behaves as before
   (closes [#898](https://github.com/lacs-project/sysknife/issues/898)).
