@@ -758,7 +758,10 @@ impl SysknifeMcpServer {
         }
     }
 
-    /// Resolve and persist a plan's steps, declaring the server's mode.
+    /// Resolve and persist a plan's steps, declaring the server's mode. Used
+    /// by the socket tests to exercise the plan boundary without the HTTP/JSON
+    /// frame.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn enrich(&self, output: &mut PlanOutput, client: &DaemonClient) -> Result<(), String> {
         enrich_with_commands(output, client, self.unattended.as_ref()).await
     }
@@ -1000,7 +1003,7 @@ impl SysknifeMcpServer {
     ) -> Result<Json<PlanOutput>, ErrorData> {
         let value = plan_intent_inner(&intent).await.map_err(tool_error)?;
         let client = DaemonClient::new(resolve_socket_target());
-        let output = plan_and_attribute(value, client)
+        let output = plan_and_attribute(value, client, self.unattended.as_ref())
             .await
             .map_err(tool_error)?;
         Ok(Json(sanitised(output).map_err(tool_error)?))
@@ -1023,7 +1026,9 @@ impl SysknifeMcpServer {
     ) -> Result<Json<ExecuteOutput>, ErrorData> {
         let steps = steps.into_iter().map(StepRequest::from).collect();
         let client = DaemonClient::new(resolve_socket_target());
-        let output = execute_and_attribute(client, steps, None).await.map_err(tool_error)?;
+        let output = execute_and_attribute(client, steps, None)
+            .await
+            .map_err(tool_error)?;
         Ok(Json(sanitised(output).map_err(tool_error)?))
     }
 
@@ -1392,10 +1397,11 @@ async fn execute_and_attribute(
 async fn plan_and_attribute(
     value: serde_json::Value,
     client: DaemonClient,
+    unattended: Option<&UnattendedMcp>,
 ) -> Result<PlanOutput, String> {
     let mut output: PlanOutput =
         serde_json::from_value(value).map_err(|e| format!("output deserialization error: {e}"))?;
-    enrich_with_commands(&mut output, &client).await?;
+    enrich_with_commands(&mut output, &client, unattended).await?;
     // One extra probe: name the host this plan belongs to (#621). A
     // transaction id is only valid on the daemon that minted it.
     attribute_host_to_output(&client, &mut output).await;
@@ -3828,7 +3834,7 @@ mod tests {
         )
         .expect("valid plan");
         let serialised = serde_json::to_value(&plan).expect("serialise brain plan");
-        let plan_output = plan_and_attribute(serialised, client())
+        let plan_output = plan_and_attribute(serialised, client(), None)
             .await
             .expect("plan over the socket");
         assert_eq!(
@@ -4566,6 +4572,8 @@ mod unattended_tests {
             intent: "check disk".into(),
             summary: String::new(),
             explanation: String::new(),
+            host: None,
+            warnings: Vec::new(),
             steps: vec![PlanStepOutput {
                 action_name: "GetDiskUsage".into(),
                 params: serde_json::json!({}),
