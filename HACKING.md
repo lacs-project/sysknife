@@ -290,9 +290,13 @@ passthrough (which is out of scope for this guide — VFIO + IOMMU is a
 separate rabbit hole). Empirically, with the default 4 vCPU / 10 GB
 RAM VM on a mid-range laptop (Intel i5-13th gen), Ollama averages
 **≈ 1 token/sec** prompt eval and **≈ 1.5 token/sec** generation.
-SysKnife's planner prompt is ~1500-2000 tokens, so **expect 2–5 minutes per
-story** even with a small tool-capable model, and longer with thinking
-models.
+SysKnife's planner request is 50 to 80 KB of system prompt and tool
+definitions, roughly 13,000 to 20,000 tokens at 4 bytes per token (measured at
+commit `3d89cff5`), and it is resent on every turn. A request that size does
+not add up with the 1 token/sec rate above and the per-story times in the
+table below, so treat those rates and times as unverified until they are
+measured again ([#896](https://github.com/lacs-project/sysknife/issues/896)). Expect
+longer with thinking models.
 
 Options we've tested live on this class of hardware:
 

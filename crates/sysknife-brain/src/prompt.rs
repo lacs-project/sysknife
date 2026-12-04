@@ -1113,6 +1113,15 @@ const DEBIAN_STATE_ACTION: StateAction = StateAction {
     returns: "host identity data (OS release, kernel, architecture)",
 };
 
+// Pre-sized buffers for the four renderers, in bytes. The size of a rendered
+// prompt is a measurement, so nothing here says what it is: the test
+// `prompt_buffers_hold_the_rendered_prompt` renders each family and fails when
+// a prompt outgrows its buffer.
+const FEDORA_PROMPT_CAPACITY: usize = 36 * 1024;
+const DEBIAN_PROMPT_CAPACITY: usize = 45 * 1024;
+const GENERIC_PROMPT_CAPACITY: usize = 30 * 1024;
+const OTHER_PROMPT_CAPACITY: usize = 30 * 1024;
+
 /// Append a shared block with the per-family state action substituted in.
 fn push_shared(s: &mut String, block: &str, state: &StateAction) {
     s.push_str(
@@ -1177,9 +1186,9 @@ fn render_fedora_prompt(prefs: Option<&str>, hint: &sysknife_types::DistroHint) 
         .as_deref()
         .map(normalise_free_text)
         .unwrap_or_else(|| "(version unknown)".to_string());
-    // Sized to the rendered prompt (measured ~35 KB) so the buffer doesn't have
-    // to grow-and-copy several times over on every `plan_intent()` call.
-    let mut s = String::with_capacity(36_864);
+    // Pre-sized so the buffer does not grow-and-copy on every `plan_intent()` call;
+    // `prompt_buffers_hold_the_rendered_prompt` fails when the prompt outgrows it.
+    let mut s = String::with_capacity(FEDORA_PROMPT_CAPACITY);
     push_preamble(&mut s, Some(hint));
     s.push_str(SPOTLIGHTING_CLAUSE);
     push_examples(&mut s, &FEDORA_STATE_ACTION, Some(hint));
@@ -1229,9 +1238,8 @@ fn render_debian_prompt(prefs: Option<&str>, hint: &sysknife_types::DistroHint) 
         .as_deref()
         .map(normalise_free_text)
         .unwrap_or_else(|| "(version unknown)".to_string());
-    // Sized to the rendered prompt (measured ~41 KB) — see the Fedora renderer
-    // above for why.
-    let mut s = String::with_capacity(43_008);
+    // See the Fedora renderer above for why the buffer is pre-sized.
+    let mut s = String::with_capacity(DEBIAN_PROMPT_CAPACITY);
     push_preamble(&mut s, Some(hint));
     s.push_str(SPOTLIGHTING_CLAUSE);
     push_examples(&mut s, &DEBIAN_STATE_ACTION, Some(hint));
@@ -1254,9 +1262,8 @@ fn render_debian_prompt(prefs: Option<&str>, hint: &sysknife_types::DistroHint) 
 }
 
 fn render_generic_prompt(prefs: Option<&str>, hint: Option<&sysknife_types::DistroHint>) -> String {
-    // Sized to the rendered prompt (measured ~29 KB) — see the Fedora renderer
-    // above for why.
-    let mut s = String::with_capacity(30_720);
+    // See the Fedora renderer above for why the buffer is pre-sized.
+    let mut s = String::with_capacity(GENERIC_PROMPT_CAPACITY);
     push_preamble(&mut s, hint);
     s.push_str(SPOTLIGHTING_CLAUSE);
     push_examples(&mut s, &FEDORA_STATE_ACTION, hint);
@@ -1273,7 +1280,7 @@ fn render_generic_prompt(prefs: Option<&str>, hint: Option<&sysknife_types::Dist
 }
 
 fn render_other_prompt(prefs: Option<&str>, hint: &sysknife_types::DistroHint) -> String {
-    let mut s = String::with_capacity(30_720);
+    let mut s = String::with_capacity(OTHER_PROMPT_CAPACITY);
     push_preamble(&mut s, Some(hint));
     s.push_str(SPOTLIGHTING_CLAUSE);
     // Use only offered actions. History and preference intents still need a
@@ -1980,5 +1987,28 @@ mod tests {
         }
         assert!(prompt.contains("AptInstall"));
         assert!(prompt.contains("GetHostState"));
+    }
+
+    #[test]
+    fn prompt_buffers_hold_the_rendered_prompt() {
+        let other = DistroHint {
+            id: "arch".into(),
+            family: sysknife_types::DISTRO_FAMILY_OTHER,
+            version: None,
+        };
+        let cases = [
+            ("fedora", Some(fedora_hint()), FEDORA_PROMPT_CAPACITY),
+            ("debian", Some(debian_hint()), DEBIAN_PROMPT_CAPACITY),
+            ("generic", None, GENERIC_PROMPT_CAPACITY),
+            ("other", Some(other), OTHER_PROMPT_CAPACITY),
+        ];
+        for (family, hint, capacity) in cases {
+            let rendered = build_system_prompt(None, hint.as_ref()).len();
+            assert!(
+                rendered <= capacity,
+                "the {family} prompt renders to {rendered} bytes but its buffer holds {capacity}: \
+                 it regrows on every plan_intent() call. Raise the capacity constant."
+            );
+        }
     }
 }
