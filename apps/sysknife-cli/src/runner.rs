@@ -389,7 +389,7 @@ fn post_preview_confirmation_required(step_by_step: bool, risk: &PlanRiskLevel) 
 /// sentence. A local literal here would be a second source of truth that could
 /// drift silently, and the failure mode of that drift is the CLI deciding an
 /// unattended run *was* recorded when it was not.
-fn unattended_marker_present(warnings: &[String]) -> bool {
+pub(crate) fn unattended_marker_present(warnings: &[String]) -> bool {
     warnings
         .iter()
         .any(|w| w == sysknife_daemon::dispatcher::UNATTENDED_WARNING)

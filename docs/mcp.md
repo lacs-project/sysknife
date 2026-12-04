@@ -79,7 +79,9 @@ decoding.
 ### `sysknife_execute`
 
 Execute a plan produced by `sysknife_plan`. Each step must include the
-one-time receipt printed by `sysknife approve <transaction-id>`.
+one-time receipt printed by `sysknife approve <transaction-id>`. A server the
+operator started in [unattended mode](#unattended-mode) accepts steps without
+one and approves them itself, up to the operator's risk ceiling.
 
 **Input**
 
@@ -189,7 +191,8 @@ to be reviewed before the surface can change.
 
 ## The Approval Workflow
 
-**The assistant must always follow this order — no exceptions:**
+**On a server started the usual way, the assistant must always follow this
+order, with no exceptions:**
 
 ```text
 1. sysknife_plan { intent }
@@ -206,13 +209,113 @@ to be reviewed before the surface can change.
    Report results
 ```
 
-**Never call `sysknife_execute` without a receipt minted by the separate CLI
-command.** A chat response such as "yes" is not an approval receipt. Receipts
+**On a server started the usual way, never call `sysknife_execute` without a
+receipt minted by the separate CLI command.** A chat response such as "yes" is
+not an approval receipt. Receipts
 are bound to one immutable preview, expire after 15 minutes, and are consumed
 atomically on first use.
 
 The daemon enforces this protocol. Prompt hooks provide guidance but are not
 the security boundary.
+
+This is the workflow of a server started the usual way. An operator who runs the
+server on a machine nobody sits at can change it when starting the server; see
+the next section.
+
+---
+
+## Unattended mode
+
+`sysknife mcp-server` takes the same switch the CLI has, with the same two keys
+and the same flags (see [Unattended mode](cli.md#unattended-mode) in the CLI
+reference):
+
+```sh
+SYSKNIFE_I_ACCEPT_UNATTENDED_ROOT=1 \
+  sysknife --dangerously-skip-approval --yes --max-risk high mcp-server
+```
+
+In an MCP client's configuration, the same thing:
+
+```json
+{
+  "mcpServers": {
+    "sysknife": {
+      "command": "sysknife",
+      "args": ["--dangerously-skip-approval", "--yes", "--max-risk", "high", "mcp-server"],
+      "env": { "SYSKNIFE_I_ACCEPT_UNATTENDED_ROOT": "1" }
+    }
+  }
+}
+```
+
+`--max-risk` is the highest risk the server approves without a person: `low`
+when you pass `--yes` alone, up to `high`. The flag without `--yes` is refused
+at startup with exit 1, because the server would claim the approval gate is off
+while approving nothing. `--yes` and `--max-risk` on their own, without both
+keys, change nothing: the server stays in the workflow above.
+
+### Who decides
+
+The operator decides, once, when the server starts. No tool argument turns the
+mode on or raises the ceiling, and nothing a tool returns can either.
+
+### How a step gets approved
+
+1. `sysknife_plan` previews each step with the unattended declaration, so the
+   daemon records it in the signed transaction row. If the daemon does not hand
+   the declaration back, it is older than the CLI and planning fails.
+2. The agent calls `sysknife_execute` with the planned steps and no
+   `approval_receipt`. The unattended server's schema makes that field optional
+   and its tool descriptions say so; the schema of a server started the usual
+   way still requires it.
+3. For each step without a receipt, the server checks its own ledger and asks
+   the daemon for its record of the transaction. It approves only if all of
+   these hold: this server process returned the transaction from
+   `sysknife_plan`, with the action and params the step now carries; the
+   recorded action is the one the step names; the recorded preview carries the
+   unattended declaration; and the recorded risk is at or below the ceiling. The
+   agent's own account of the step is never read, so a step that understates its
+   risk gains nothing. A transaction a command-line run left queued, or one from
+   a plan that failed part-way, is not in the ledger and is not approved, even
+   though the daemon's history can list it.
+4. If any step fails that check, the call is refused and nothing executes, not
+   even the steps before it. The refusal names each transaction and says why.
+   When only a person can approve the step, it gives the
+   `sysknife approve <transaction-id>` command. The agent passes the receipt
+   that command prints, and a step that carries a receipt runs as it always did.
+5. Otherwise the server mints each receipt just before it executes the step.
+
+### Limits
+
+- **The ceiling binds the MCP tools, not the daemon.** The server enforces
+  `--max-risk`. The daemon has no notion of it and approves or executes any
+  queued transaction that a valid request names. An agent that also has a shell
+  as the same Linux user is outside this boundary, as it is in the attended
+  workflow.
+- **Nobody reads the plan.** Text from a read-only tool (a package description,
+  a unit file, a journal line) can steer what an agent plans, and the server
+  approves the result up to the ceiling. Choose the lowest `--max-risk` that
+  does the job.
+- **A checked plan can still stop part-way.** The check before the first step
+  covers the ledger, the action, params, the declaration and the ceiling. It
+  cannot cover time: a receipt expires 15 minutes after the preview, so a long
+  early step can make a later step fail at approval. The server stops at the
+  first failed step and reports it; earlier steps stay done.
+- **The setup wizard's memory rule asks the agent to stop.** `sysknife-setup`
+  installs a rule that tells the agent to wait for you after `sysknife_plan`.
+  On a machine nobody sits at, remove it, or the agent will wait.
+- **`--dry-run` and `--step-by-step` are refused.** The server has no preview
+  mode and nobody to pause for, so it exits with code 1 instead of ignoring
+  them.
+
+### What stays in force
+
+The typed-action catalogue, the polkit allowlist, the binding of a receipt to
+one immutable preview, its single use and 15-minute expiry, and the signed audit
+chain all apply as before. The plan's `warnings` carry the daemon's sentence
+that no human approved the step, and so does the audit row. The MCP server writes
+no preferences, so `remember` and `forget` are not reachable in either mode.
 
 ---
 
@@ -354,5 +457,6 @@ Claude:  [calls sysknife_execute with transaction_id and approval_receipt]
 | `high`   | Destructive or hard to reverse (e.g. rpm-ostree)  | One-time receipt |
 
 Risk changes how prominently the plan should be reviewed; it never replaces
-the receipt requirement. The standalone CLI additionally uses stronger
+the receipt requirement. In [unattended mode](#unattended-mode) the operator's
+`--max-risk` decides which levels the server approves itself. The standalone CLI additionally uses stronger
 confirmation prompts for high-risk actions.

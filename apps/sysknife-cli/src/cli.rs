@@ -293,8 +293,9 @@ pub const UNATTENDED_CONSENT_VALUE: &str = "1";
 /// Proof that both halves of the two-key rule were supplied.
 ///
 /// The type exists so `skip_approval` cannot be set from a bare boolean at a
-/// call site. `ApprovalPolicy::new_unattended` takes the boolean, but the only
-/// `true` in the binary comes from [`UnattendedConsent::resolve`].
+/// call site. `ApprovalPolicy::new` takes the boolean, but every `true` in the
+/// binary derives from [`UnattendedConsent::resolve`]: the CLI through
+/// `build_run_opts`, the MCP server through `UnattendedMcp::from_flags`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum UnattendedConsent {
     /// Neither half supplied. Normal operation.

@@ -47,9 +47,14 @@ impl McpChild {
     /// this process instead would race every other test in the binary that
     /// reads the same variables.
     fn spawn_with_env(envs: &[(&str, &OsStr)]) -> Self {
+        Self::spawn_with_args(&["mcp-server"], envs)
+    }
+
+    /// `spawn_with_env`, with the command line chosen by the test.
+    fn spawn_with_args(args: &[&str], envs: &[(&str, &OsStr)]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_sysknife"));
         command
-            .arg("mcp-server")
+            .args(args)
             // Exercise startup fallback without relying on a developer's daemon.
             .env("SYSKNIFE_SOCKET", "/nonexistent/sysknife-mcp-test.sock")
             .stdin(Stdio::piped())
@@ -529,4 +534,296 @@ fn audit_verify_over_stdio_checks_the_configured_anchor() {
         report["status"], "cannot_verify",
         "an unreadable configured anchor must make the verdict inconclusive: {report}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Unattended mode (#898), over the real wire
+// ---------------------------------------------------------------------------
+
+/// A daemon that answers every request type an unattended `sysknife_execute`
+/// makes, one request per connection, and records the order they arrived in.
+struct RecordingDaemon {
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RecordingDaemon {
+    /// `risk` is the risk the daemon recorded for transaction `tx-1`.
+    fn start(socket: &std::path::Path, risk: &'static str) -> Self {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::Ordering;
+
+        let listener = UnixListener::bind(socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log, halt) = (Arc::clone(&requests), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            while !halt.load(Ordering::SeqCst) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(FRAME_TIMEOUT)).unwrap();
+                let mut size = [0; 4];
+                if stream.read_exact(&mut size).is_err() {
+                    continue;
+                }
+                let mut bytes = vec![0; u32::from_le_bytes(size) as usize];
+                stream.read_exact(&mut bytes).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let kind = request["type"].as_str().unwrap_or("?").to_owned();
+                log.lock().unwrap().push(kind.clone());
+                let preview = serde_json::json!({
+                    "summary": "s", "risk_level": risk, "current_state": {},
+                    "proposed_change": {}, "expected_side_effects": [],
+                    "reboot_required": false, "rollback_available": false,
+                    "warnings": [sysknife_daemon::dispatcher::UNATTENDED_WARNING],
+                    "request_hash": "hash",
+                });
+                let response = match kind.as_str() {
+                    "query_state" => serde_json::json!({
+                        "type": "state_response", "request_id": request["request_id"],
+                        "state": {"host_name": "h", "deployment": "",
+                            "host_distro": {"Ubuntu": {"major": 24, "minor": 4}}}
+                    }),
+                    "approval_details" => serde_json::json!({
+                        "type": "approval_details_response",
+                        "request_id": request["request_id"],
+                        "transaction_id": "tx-1", "action_name": "GetDiskUsage",
+                        "preview": preview,
+                    }),
+                    "approve" => serde_json::json!({
+                        "type": "approval_response", "request_id": request["request_id"],
+                        "approval_receipt": "receipt-minted-by-the-server",
+                    }),
+                    "execute" => serde_json::json!({
+                        "type": "job_completed",
+                        "result": {"transaction_id": "tx-1", "status": "succeeded",
+                            "summary": "done", "warnings": [],
+                            "needs_reboot": false, "rollback_ref": null}
+                    }),
+                    other => panic!("unexpected request {other:?}"),
+                };
+                let bytes = serde_json::to_vec(&response).unwrap();
+                let _ = stream.write_all(&(bytes.len() as u32).to_le_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+        });
+        Self {
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Requests received after the startup `query_state` discovery.
+    fn workflow_requests(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|kind| kind.as_str() != "query_state")
+            .cloned()
+            .collect()
+    }
+}
+
+impl Drop for RecordingDaemon {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn initialise(server: &mut McpChild) {
+    server.send(
+        &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "unattended-test", "version": "0"}}}),
+    );
+    assert!(server.recv_response().get("error").is_none());
+    server.send(&serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+}
+
+fn execute_without_receipt() -> serde_json::Value {
+    serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+    "params": {"name": "sysknife_execute", "arguments": {"steps": [
+        {"transaction_id": "tx-1", "action_name": "GetDiskUsage", "params": {}}
+    ]}}})
+}
+
+/// Whether `sysknife_execute` in a `tools/list` reply requires the receipt.
+fn execute_requires_receipt(listed: &serde_json::Value) -> bool {
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let execute = tools
+        .iter()
+        .find(|tool| tool["name"] == "sysknife_execute")
+        .expect("sysknife_execute is listed");
+    fn required(v: &serde_json::Value) -> Option<bool> {
+        match v {
+            serde_json::Value::Object(map) => {
+                if map
+                    .get("properties")
+                    .is_some_and(|p| p.get("transaction_id").is_some())
+                {
+                    return Some(
+                        v["required"]
+                            .as_array()
+                            .is_some_and(|r| r.iter().any(|f| f == "approval_receipt")),
+                    );
+                }
+                map.values().find_map(required)
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(required),
+            _ => None,
+        }
+    }
+    required(&execute["inputSchema"]).expect("the step schema is present")
+}
+
+/// Planning needs a language model, so this test cannot plan. It sends a step
+/// the daemon holds with the unattended declaration, as a command-line run or a
+/// plan that failed part-way would leave behind, and checks the server refuses
+/// it: only a step this server returned from `sysknife_plan` is approvable. The
+/// approving path itself, plan then execute through one server, is covered in
+/// `mcp_server::unattended_tests` against a fake daemon.
+#[test]
+fn an_unattended_server_refuses_a_declared_step_it_never_planned_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let daemon = RecordingDaemon::start(&socket, "low");
+    let mut server = McpChild::spawn_with_args(
+        &[
+            "--dangerously-skip-approval",
+            "--yes",
+            "--max-risk",
+            "high",
+            "mcp-server",
+        ],
+        &[
+            ("SYSKNIFE_SOCKET", socket.as_os_str()),
+            ("SYSKNIFE_I_ACCEPT_UNATTENDED_ROOT", OsStr::new("1")),
+        ],
+    );
+    initialise(&mut server);
+
+    server.send(
+        &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    );
+    let listed = server.recv_response();
+    assert!(
+        !execute_requires_receipt(&listed),
+        "an unattended server must not require the caller to bring a receipt"
+    );
+
+    server.send(&execute_without_receipt());
+    let reply = server.recv_response();
+    let text = reply.to_string();
+    assert!(
+        reply.get("error").is_some() || reply["result"]["isError"] == true,
+        "{reply}"
+    );
+    assert!(text.contains("did not plan"), "{reply}");
+    assert!(text.contains("sysknife approve"), "{reply}");
+    assert_eq!(
+        daemon.workflow_requests(),
+        ["approval_details"],
+        "the server read the record and approved nothing"
+    );
+}
+
+/// `--yes --max-risk high` is the CLI's own pair. Without the dangerous flag and
+/// its environment key they must change nothing about the MCP server.
+#[test]
+fn without_the_two_keys_the_server_stays_attended_whatever_else_is_passed() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let daemon = RecordingDaemon::start(&socket, "low");
+    let mut server = McpChild::spawn_with_args(
+        &["--yes", "--max-risk", "high", "mcp-server"],
+        &[("SYSKNIFE_SOCKET", socket.as_os_str())],
+    );
+    initialise(&mut server);
+
+    server.send(
+        &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    );
+    assert!(execute_requires_receipt(&server.recv_response()));
+
+    server.send(&execute_without_receipt());
+    let reply = server.recv_response();
+    assert!(
+        reply.get("error").is_some() || reply["result"]["isError"] == true,
+        "an attended server must reject a step with no receipt: {reply}"
+    );
+    assert_eq!(
+        daemon.workflow_requests(),
+        Vec::<String>::new(),
+        "nothing reached the daemon"
+    );
+}
+
+#[test]
+fn the_unattended_flag_without_yes_refuses_to_start_and_says_so() {
+    let output = Command::new(env!("CARGO_BIN_EXE_sysknife"))
+        .args(["--dangerously-skip-approval", "mcp-server"])
+        .env("SYSKNIFE_SOCKET", "/nonexistent/sysknife-mcp-test.sock")
+        .env("SYSKNIFE_I_ACCEPT_UNATTENDED_ROOT", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run sysknife mcp-server");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--yes"), "{stderr}");
+    assert!(stderr.contains("--max-risk"), "{stderr}");
+    assert!(
+        !stderr.contains("approval gate is OFF"),
+        "a server that refuses to start must not first announce the gate is off: {stderr}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "nothing but JSON-RPC may reach stdout: {:?}",
+        output.stdout
+    );
+}
+
+/// The server has no dry-run mode and nobody to pause for. Accepting either
+/// flag would run the agent's steps for real while the command line said
+/// otherwise, so the server refuses to start, before it prints the banner.
+#[test]
+fn the_unattended_flag_with_dry_run_or_step_by_step_refuses_to_start() {
+    for flag in ["--dry-run", "--step-by-step"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sysknife"))
+            .args([
+                "--dangerously-skip-approval",
+                "--yes",
+                "--max-risk",
+                "high",
+                flag,
+                "mcp-server",
+            ])
+            .env("SYSKNIFE_SOCKET", "/nonexistent/sysknife-mcp-test.sock")
+            .env("SYSKNIFE_I_ACCEPT_UNATTENDED_ROOT", "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run sysknife mcp-server");
+        assert_eq!(output.status.code(), Some(1), "{flag}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(flag), "{flag}: {stderr}");
+        assert!(
+            !stderr.contains("approval gate is OFF"),
+            "{flag}: the banner printed before the refusal: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{flag}: {:?}", output.stdout);
+    }
 }
