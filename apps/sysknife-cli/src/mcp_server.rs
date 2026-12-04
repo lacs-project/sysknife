@@ -3644,6 +3644,28 @@ mod tests {
                     let Ok(raw) = framed.recv().await else { return };
                     let req: serde_json::Value = serde_json::from_slice(&raw).unwrap();
                     let resp = match req["type"].as_str() {
+                        Some("describe") => serde_json::json!({
+                            "type": "describe_response",
+                            "request_id": req["request_id"],
+                            "command": "get-disk-usage --dry-run"
+                        }),
+                        Some("preview") => serde_json::json!({
+                            "type": "preview_response",
+                            "request_id": req["request_id"],
+                            "transaction_id": "tx-preview-1",
+                            "preview": {
+                                "action_name": req["action_name"],
+                                "summary": "read disk usage",
+                                "risk_level": "low",
+                                "current_state": {},
+                                "proposed_change": {},
+                                "expected_side_effects": [],
+                                "reboot_required": false,
+                                "rollback_available": true,
+                                "warnings": [],
+                                "request_hash": format!("{:064}", 1)
+                            }
+                        }),
                         Some("query_state") => serde_json::json!({
                             "type": "state_response",
                             "request_id": req["request_id"],
@@ -3784,6 +3806,38 @@ mod tests {
             "the execute result must name the host that answered"
         );
         assert!(result.warnings.is_empty());
+
+        // #621, plan side: the same helper the `sysknife_plan` tool calls,
+        // fed a real serialised brain `Plan` against this mock daemon. The
+        // helper needs describe/preview/query_state arms; deleting the
+        // attribution line inside plan_and_attribute turns the host
+        // assertion below red (maintainer mutant P).
+        use sysknife_brain::action_name::ActionName;
+        use sysknife_brain::planner::{Plan, PlanStep};
+        let plan = Plan::new(
+            "show disk usage".to_string(),
+            "one step".to_string(),
+            "because".to_string(),
+            vec![PlanStep::new(
+                ActionName::parse("GetDiskUsage").unwrap(),
+                "check disk usage".to_string(),
+                sysknife_brain::planner::PlanRiskLevel::Low,
+                serde_json::json!({}),
+            )
+            .expect("valid step")],
+        )
+        .expect("valid plan");
+        let serialised = serde_json::to_value(&plan).expect("serialise brain plan");
+        let plan_output = plan_and_attribute(serialised, client())
+            .await
+            .expect("plan over the socket");
+        assert_eq!(
+            plan_output.host.as_ref().map(|h| h.name.as_str()),
+            Some("web01"),
+            "the plan must name the host that answered"
+        );
+        assert_eq!(plan_output.steps[0].transaction_id, "tx-preview-1");
+        assert_eq!(plan_output.steps[0].command, "get-disk-usage --dry-run");
 
         server.abort();
     }
