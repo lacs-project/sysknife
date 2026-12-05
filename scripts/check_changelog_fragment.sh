@@ -13,10 +13,12 @@
 # Production paths. The diff BASE...HEAD touches production when any path in it,
 # on either side of a rename and including a deletion, starts with one of:
 #
-#   crates/*/src/    one directory level for the crate, as in crates/sysknife-brain/src/
-#   apps/*/src/      the same for apps/
-#   packages/        everything under it
-#   packaging/       everything under it
+#   crates/*/src/      one directory level for the crate, as in crates/sysknife-brain/src/
+#   crates/*/proto/    the protobuf schema that build.rs compiles into the wire types
+#   crates/*/build.rs  the build script itself, matched as the whole path
+#   apps/*/src/        the same as crates/*/src/, for apps/
+#   packages/          everything under it
+#   packaging/         everything under it
 #
 # One exception inside packages/: a packages/*/package.json whose only change is
 # its "version" line is the release bump, and it is not production.
@@ -53,6 +55,8 @@ head="$2"
 
 production=(
     '^crates/[^/]+/src/'
+    '^crates/[^/]+/proto/'
+    '^crates/[^/]+/build\.rs$'
     '^apps/[^/]+/src/'
     '^packages/'
     '^packaging/'

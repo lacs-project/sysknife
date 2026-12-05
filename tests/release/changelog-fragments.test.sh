@@ -46,6 +46,7 @@ make_check_fixture() {
         cp "$repo_root/$path" "$fx/$path" || fail "cannot copy $path into the fixture"
     done
     for path in crates/sysknife-x/src/lib.rs crates/sysknife-x/tests/it.rs crates/sysknife-x/Cargo.toml \
+        crates/sysknife-x/build.rs crates/sysknife-x/proto/x/v1/x.proto \
         apps/sysknife-cli/src/main.rs apps/sysknife-cli/tests/t.rs packages/setup/index.js \
         packaging/sysknife.service tests/e2e/story.sh docs/guide.md .github/workflows/ci.yml; do
         mkdir -p "$fx/$(dirname "$path")"
@@ -156,6 +157,17 @@ case_check_requires_a_fragment_for_packages() {
 
 case_check_requires_a_fragment_for_packaging() {
     production_alone packaging/sysknife.service
+}
+
+# crates/sysknife-proto/build.rs compiles proto/sysknife/v1/sysknife.proto into
+# the wire types the daemon, the CLI and the desktop app share. Neither file sits
+# under src/, and an edit to either changes what ships.
+case_check_requires_a_fragment_for_a_proto_file() {
+    production_alone crates/sysknife-x/proto/x/v1/x.proto
+}
+
+case_check_requires_a_fragment_for_a_build_script() {
+    production_alone crates/sysknife-x/build.rs
 }
 
 case_check_requires_a_fragment_for_a_new_production_file() {
@@ -269,6 +281,52 @@ case_check_counts_a_manifest_that_is_new() {
     run_check main pr
     expect_rc 1
     expect_out 'packages/setup/package.json'
+}
+
+case_check_counts_a_version_line_that_carries_another_key() {
+    make_manifest_fixture "$scratch/c-manifest-two-keys"
+    sed -i 's/"version": "0.30.5",/"version": "0.31.0", "main": "cli.js",/' "$fx/packages/setup/package.json"
+    grep -Fq '"main": "cli.js"' "$fx/packages/setup/package.json" || fail "the fixture did not add the key"
+    commit "fix: bump the version and add an entry point on one line"
+    run_check main pr
+    expect_rc 1
+    expect_out 'packages/setup/package.json'
+}
+
+# ---------------------------------------------------------------------------
+# The check: the range starts at the merge base
+# ---------------------------------------------------------------------------
+
+# CI passes the tip of the base branch (github.event.pull_request.base.sha), and
+# main has usually moved on since the pull request branched. The check diffs
+# from the merge base, so what main did after the branch is not the pull
+# request's change.
+case_check_ignores_production_changes_main_made_after_the_branch() {
+    make_check_fixture "$scratch/c-base-moved"
+    change docs/guide.md
+    commit "docs: reword the guide"
+    g checkout -q main
+    change crates/sysknife-x/src/lib.rs
+    fragment base-fix.md "$valid_fragment"
+    commit "fix: a production change that lands on main first (#2)"
+    run_check main pr
+    expect_rc 0
+    expect_out 'touches no production path'
+}
+
+# A release on main folds every fragment into CHANGELOG.md and deletes the
+# files. A branch cut before the release still holds them, and they are not
+# fragments it adds.
+case_check_does_not_count_a_fragment_main_removed_after_the_branch() {
+    make_check_fixture "$scratch/c-base-folded"
+    change crates/sysknife-x/src/lib.rs
+    commit "fix: a production change with no fragment"
+    g checkout -q main
+    g rm -q changelog.d/old-fragment.md
+    g commit -q -m "release: fold the fragments"
+    run_check main pr
+    expect_rc 1
+    expect_out 'adds no changelog.d/*.md fragment'
 }
 
 # ---------------------------------------------------------------------------

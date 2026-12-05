@@ -56,6 +56,8 @@ rename, and a deleted file counts. The production paths are:
 | Pattern | Example |
 |---|---|
 | `crates/*/src/**` | `crates/sysknife-brain/src/planner.rs` |
+| `crates/*/proto/**` | `crates/sysknife-proto/proto/sysknife/v1/sysknife.proto` |
+| `crates/*/build.rs` | `crates/sysknife-proto/build.rs` |
 | `apps/*/src/**` | `apps/sysknife-cli/src/runner.rs` |
 | `packages/**` | `packages/setup/index.js` |
 | `packaging/**` | `packaging/sysknife-daemon.service` |
