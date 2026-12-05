@@ -334,7 +334,8 @@ tracker, and each is cheap:
   and the test it skipped is usually the one that fails.
 
 **Your changelog entry.** A change to production code (`crates/*/src/`,
-`apps/*/src/`, `packages/` or `packaging/`) adds one file under `changelog.d/`.
+`crates/*/proto/`, `crates/*/build.rs`, `apps/*/src/`, `packages/` or
+`packaging/`) adds one file under `changelog.d/`.
 The first line names the section, one of `Added`, `Changed`, `Fixed` or
 `Security`. The rest is the entry as it will read in `CHANGELOG.md`, with `({pr})`
 where the link to your pull request goes. You do not know the number yet, so the
