@@ -12,6 +12,38 @@ Releases before `0.2.5` predate the public launch; their notes live in the
 
 ## [Unreleased]
 
+## [0.32.0] — 2026-12-06
+
+### Added
+
+- **`ListFailedUnits` lists every systemd unit in a failed state.** ([#872](https://github.com/lacs-project/sysknife/pull/872)) A
+  read-only, low-risk action that runs `systemctl --failed` across all unit
+  types in one call and reports an error instead of an empty list when
+  `systemctl` itself fails. Closes
+  [#683](https://github.com/lacs-project/sysknife/issues/683). Thanks to
+  [@Georgefifth](https://github.com/Georgefifth).
+- **`sysknife mcp-server` honours `--dangerously-skip-approval`.** ([#899](https://github.com/lacs-project/sysknife/pull/899)) With
+  `SYSKNIFE_I_ACCEPT_UNATTENDED_ROOT=1`, `--yes` and `--max-risk`, the MCP server
+  approves steps up to that risk ceiling without a person at a terminal. It
+  reads the daemon's record of each transaction, never the caller's claim, and
+  refuses the whole call before anything runs if one step is above the ceiling
+  or was not planned by this server. Before this the flag printed "the approval
+  gate is OFF" and the MCP server still demanded a receipt for every step. The
+  mode needs both keys and `--yes`, and it refuses `--dry-run` and
+  `--step-by-step`; without the keys the server behaves as before
+  (closes [#898](https://github.com/lacs-project/sysknife/issues/898)).
+
+### Fixed
+
+- **A refused `Execute` no longer leaves its transaction `Running`.** ([#893](https://github.com/lacs-project/sysknife/pull/893)) When
+  the daemon refused an `Execute` after consuming the approval (a drifted
+  autoremove set, a failed re-simulate, a changed or missing deployment, or a
+  missing preview), the transaction stayed `Running` until the daemon restarted.
+  It now ends `Failed`, the audit chain records `status_failed`, and the
+  exclusion locks are released (closes
+  [#644](https://github.com/lacs-project/sysknife/issues/644)).
+- **Re-running `sysknife-setup` no longer fails with `ETXTBSY` while the daemon is running.** ([#894](https://github.com/lacs-project/sysknife/pull/894)) The wizard opened the installed binary for writing, which Linux refuses for a running executable, so every upgrade through the documented rerun path aborted with `Install failed: ETXTBSY: text file is busy`, possibly after the CLI had already been replaced. It now writes each binary to a `.new` file and renames it into place, and replaces both binaries only after both were written, so a failure never leaves a CLI and daemon from different releases. When the `sysknife-daemon` user unit is active it is restarted to run the new binary, and the wizard prints the command if the restart fails (closes [#563](https://github.com/lacs-project/sysknife/issues/563)). Thanks to [@CreedTech](https://github.com/CreedTech).
+
 ## [0.31.0] — 2026-11-30
 
 ### Added
