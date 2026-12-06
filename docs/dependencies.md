@@ -65,7 +65,8 @@ with its sudo grants. Say in the pull request why the daemon needs it.
   Dependabot entry.
 - Dependabot security alerts and security updates are on for the repository
   and skip the cooldown.
-- `cargo audit` runs on every pull request (required) and daily on `main`;
+- `cargo audit --deny yanked` runs on every pull request (required) and daily
+  on `main`, so a yanked crate in `Cargo.lock` fails it;
   `npm-audit.yml` runs daily; `dependency-review` checks every pull request
   (required).
 - OpenSSF Scorecard runs weekly.

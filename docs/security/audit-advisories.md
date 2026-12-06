@@ -1,7 +1,10 @@
 # Accepted `cargo audit` advisories
 
-`cargo audit` is run in CI (`.github/workflows/ci.yml`, `security-audit` job).
-It **fails the build on any vulnerability**. The advisories listed here are the
+`cargo audit --deny yanked` is run in CI (`.github/workflows/ci.yml`,
+`security-audit` job). It **fails the build on any vulnerability and on any
+yanked crate** in `Cargo.lock`; a yank is not an advisory, and plain `cargo audit`
+only warns about it. When a yank turns it red, `cargo update -p <crate>` moves
+that entry to a release that is not yanked. The advisories listed here are the
 accepted **unmaintained** and **unsound** warnings — every one of them enters
 the dependency graph **only** through the Tauri desktop shell
 (`sysknife-shell`) and its GTK3 / webview stack.
@@ -13,7 +16,7 @@ security-sensitive trust boundary) do not link any of them. Verify with:
 
 ```sh
 cargo tree -e no-dev -i <crate>        # shows the path is via tauri/gtk only
-cargo audit                             # full current report
+cargo audit --deny yanked               # full current report, as CI runs it
 ```
 
 ## Unsound (informational)

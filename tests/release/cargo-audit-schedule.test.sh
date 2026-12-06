@@ -127,15 +127,16 @@ if len(install_steps) != 1:
 if install_steps[0].get("with", {}).get("tool") != "cargo-audit":
     sys.exit("FAIL: install action must install cargo-audit")
 
-# The scheduled audit must run without advisory ignores.
+# The scheduled audit must run without advisory ignores, and must deny yanked
+# crates, which plain `cargo audit` only warns about.
 commands = [step.get("run", "") for step in steps if "run" in step]
 
-if commands.count("cargo audit") != 1:
-    sys.exit("FAIL: workflow must run plain cargo audit exactly once")
+if commands.count("cargo audit --deny yanked") != 1:
+    sys.exit("FAIL: workflow must run cargo audit --deny yanked exactly once")
 
 # The scheduled audit must actually run and must not mask failures. Both the job
 # and the step that runs cargo audit can switch it off or make it non-blocking.
-audit_step = next(step for step in steps if step.get("run") == "cargo audit")
+audit_step = next(step for step in steps if step.get("run") == "cargo audit --deny yanked")
 
 for scope, owner in (("job", cargo_job), ("step", audit_step)):
     if "if" in owner and not is_boolean(owner["if"], True):
@@ -199,7 +200,7 @@ expect_green() {
 }
 
 job='/^  cargo-audit:$/a\'
-step='/run: cargo audit$/a\'
+step='/run: cargo audit --deny yanked$/a\'
 
 expect_red job-if-false "cargo-audit job must run unconditionally" "${job}    if: false"
 expect_red job-if-expression-false "cargo-audit job must run unconditionally" "${job}"'    if: ${{ false }}'
@@ -210,7 +211,7 @@ expect_red step-if-false "cargo-audit step must run unconditionally" "${step}   
 expect_red step-if-expression-false "cargo-audit step must run unconditionally" "${step}"'        if: ${{ false }}'
 expect_red step-continue-true "cargo-audit step must not set continue-on-error" "${step}        continue-on-error: true"
 expect_red step-continue-expression "cargo-audit step must not set continue-on-error" "${step}"'        continue-on-error: ${{ true }}'
-expect_red audit-failure-ignored "workflow must run plain cargo audit exactly once" 's/run: cargo audit$/run: cargo audit || true/'
+expect_red audit-failure-ignored "workflow must run cargo audit --deny yanked exactly once" 's/run: cargo audit --deny yanked$/run: cargo audit --deny yanked || true/'
 expect_red cron-weekly "cargo audit must run daily at 06:17 UTC" 's/17 6 \* \* \*/17 6 * * 1/'
 
 expect_green job-if-true "${job}    if: true"

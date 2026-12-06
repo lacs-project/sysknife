@@ -25,4 +25,4 @@ jobs:
           tool: cargo-audit
 
       - name: Audit dependencies for known RustSec advisories
-        run: cargo audit
+        run: cargo audit --deny yanked

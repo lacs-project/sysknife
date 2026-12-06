@@ -262,6 +262,15 @@ prerequisite. Install it into the same Python environment used to run the gate:
 `python3 -m pip install yamllint==1.38.0`. A missing parser or unreadable workflow
 fails the gate instead of falling back to text matching.
 
+**A yanked crate in `Cargo.lock` fails `security-audit`.** A yank is not an
+advisory, so plain `cargo audit` only warns about one, and the lockfile then names
+a release that a fresh resolve cannot select. `cargo audit --deny yanked` makes it
+a failure, in the required `security-audit` job, the daily run on `main` and
+`scripts/ci-local.sh`. When an upstream yank turns a pull request red, run
+`cargo update -p <crate>` and commit the one lockfile entry that moves.
+`scripts/check_audit_denies_yanked.sh` fails when any of those calls drops the
+flag; `docs/developer-guide.md` has the details.
+
 **A change that touches no Rust skips the Rust gate.** The workspace suite exists
 to stop a Rust regression reaching `main`, and a diff with no `.rs` file in it
 cannot cause one:
