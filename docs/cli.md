@@ -475,7 +475,7 @@ the command:
 | `--json` | Emit NDJSON to stdout — one JSON object per event (plan, preview, progress, result).  All colour and spinner output is suppressed.  Safe to pipe. |
 | `--timeout SECS` | Hard wall-clock limit for the CLI invocation in seconds. Stops waiting when exceeded; see exit codes below. |
 | `--log-to FILE` | Tee stdout to FILE in addition to the terminal. Appends if the file exists; stderr diagnostics are not captured. |
-| `--dangerously-skip-approval` | Raises the ceiling `--yes` is clamped to from MEDIUM to HIGH, so `--yes --max-risk high` approves HIGH-risk steps too. It does not switch on `--yes`, `--max-risk` or `--non-interactive`; pass them yourself. Refuses to run unless `SYSKNIFE_I_ACCEPT_UNATTENDED_ROOT=1` is also set. See [Unattended mode](#unattended-mode). |
+| `--dangerously-skip-approval` | Raises the ceiling `--yes` is clamped to from MEDIUM to HIGH, so `--yes --max-risk high` approves HIGH-risk steps too. It does not switch on `--yes`, `--max-risk` or `--non-interactive`; pass them yourself. Refuses to run unless `SYSKNIFE_I_ACCEPT_UNATTENDED_ROOT=1` is also set. On `mcp-server` it turns on the [MCP unattended mode](mcp.md#unattended-mode). See [Unattended mode](#unattended-mode). |
 
 ---
 
@@ -512,6 +512,11 @@ adds the flag must therefore also provide the environment variable. The
 unattended-mode banner is written to stderr, so structured stdout remains clean.
 
 The flag has no short form and no abbreviation. Typing it has to be a decision.
+
+`sysknife mcp-server` honours the same two keys and the same `--yes` and
+`--max-risk` flags, so an MCP agent can run unattended too. Without `--yes` the
+server refuses to start. The mechanism is in
+[Unattended mode](mcp.md#unattended-mode) of the MCP reference.
 
 ### What it turns off
 

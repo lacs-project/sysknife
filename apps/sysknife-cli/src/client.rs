@@ -670,16 +670,8 @@ impl DaemonClient {
     // Async operations
     // ------------------------------------------------------------------
 
-    /// Preview a plan step and return its persisted transaction identity.
-    pub async fn preview(
-        &self,
-        action_name: &str,
-        params: &Value,
-    ) -> Result<PreparedPreview, CliError> {
-        self.preview_declaring(action_name, params, false).await
-    }
-
-    /// `preview`, declaring whether this client's approval gate is lifted.
+    /// Preview a plan step and return its persisted transaction identity,
+    /// declaring whether this client's approval gate is lifted.
     ///
     /// The daemon records the declaration in the signed transaction row. It
     /// grants nothing, so a client that omits it gains no permission; what it
@@ -1363,7 +1355,7 @@ mod tests {
 
         let client = DaemonClient::new(socket_path.clone());
         let envelope = client
-            .preview("GetDiskUsage", &serde_json::json!({}))
+            .preview_declaring("GetDiskUsage", &serde_json::json!({}), false)
             .await
             .unwrap();
 
@@ -1662,7 +1654,7 @@ mod tests {
     async fn preview_connection_failure_maps_to_config_or_daemon() {
         let client = DaemonClient::new(PathBuf::from("/tmp/sysknife-no-such-socket-xyzzy.sock"));
         let err = client
-            .preview("GetDiskUsage", &serde_json::json!({}))
+            .preview_declaring("GetDiskUsage", &serde_json::json!({}), false)
             .await
             .unwrap_err();
         assert!(
@@ -1956,7 +1948,7 @@ mod tests {
 
         let client = DaemonClient::new(socket_path.clone());
         let err = client
-            .preview("GetDiskUsage", &serde_json::json!({}))
+            .preview_declaring("GetDiskUsage", &serde_json::json!({}), false)
             .await
             .unwrap_err();
 
@@ -1996,7 +1988,7 @@ mod tests {
 
         let client = DaemonClient::new(socket_path.clone());
         let err = client
-            .preview("GetFoo", &serde_json::json!({}))
+            .preview_declaring("GetFoo", &serde_json::json!({}), false)
             .await
             .unwrap_err();
 
@@ -2035,7 +2027,7 @@ mod tests {
 
         let client = DaemonClient::new(socket_path.clone());
         let err = client
-            .preview("GetDiskUsage", &serde_json::json!({}))
+            .preview_declaring("GetDiskUsage", &serde_json::json!({}), false)
             .await
             .unwrap_err();
 

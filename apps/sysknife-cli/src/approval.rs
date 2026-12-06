@@ -104,11 +104,13 @@ impl ApprovalPolicy {
     /// so no call site can pick up the human-in-the-loop rule by accident and
     /// none can drop it without saying so on the same line.
     ///
-    /// `skip_approval` must only ever come from
+    /// `skip_approval` must only ever derive from a granted
     /// [`crate::cli::UnattendedConsent`], which is the single place that reads
-    /// both the flag and the environment variable. Passing `true` from
-    /// anywhere else defeats the two-key rule; the structural test in
-    /// `main.rs` pins that there is exactly one such call site.
+    /// both the flag and the environment variable. The CLI takes it from
+    /// `build_run_opts` in `main.rs`, and the MCP server through
+    /// [`crate::mcp_unattended::UnattendedMcp`], a type only `from_flags` can
+    /// build and only from a granted consent. Passing `true` from anywhere else
+    /// defeats the two-key rule.
     pub fn new(
         yes: bool,
         max_risk: Option<MaxRisk>,
