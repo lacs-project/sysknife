@@ -210,6 +210,37 @@ definitions, or the model.
 no-op. Ignoring it would send a run meant to be hermetic to the live model, and
 the only symptom would be the bill.
 
+## The unattended MCP server against the real daemon
+
+`sysknife --dangerously-skip-approval mcp-server` approves steps by itself, so
+its guards run once against the installed daemon and not only against the fake
+one in the unit tests. `tests/e2e/mcp-unattended.sh` starts the server inside the
+VM, talks MCP to it over stdio and checks fifteen things. The server:
+
+- plans a low-risk step, runs it with no receipt, and the daemon's history shows
+  it as succeeded;
+- carries the unattended declaration in the signed preview;
+- refuses a step the daemon rates above `--max-risk` and leaves it unexecuted;
+- refuses a transaction id it never planned, without asking the daemon about it;
+- refuses a planned step whose params changed;
+- refuses a step that a second server on the same daemon planned.
+
+```sh
+UBUNTU_RELEASE=noble tests/e2e/ubuntu-vm.sh start
+UBUNTU_RELEASE=noble tests/e2e/ubuntu-vm.sh provision   # installs the checked-out build
+UBUNTU_RELEASE=noble tests/e2e/mcp-unattended.sh        # replay: no network, no key
+```
+
+The model's two plans come from `tests/e2e/mcp-unattended/ubuntu-noble-gpt-oss-120b.json`,
+so a replay needs nothing but the VM. The cassette is keyed on the system
+prompt, the tool schema and the model: after a change to any of them, record it
+again with `GROQ_API_KEY=... SYSKNIFE_CASSETTE_MODE=record tests/e2e/mcp-unattended.sh`.
+The key goes to the guest on stdin and is not stored there. The run executes
+`apt update` in the guest, and plans `cowsay` without installing it.
+
+This needs a VM, so CI does not run it. Run it before merging a change to
+`mcp_unattended.rs` or to the execute path in `mcp_server.rs`.
+
 ## Running all three VMs in parallel
 
 All three VMs bind to different host SSH ports (2222, 2223, 2224) so they
