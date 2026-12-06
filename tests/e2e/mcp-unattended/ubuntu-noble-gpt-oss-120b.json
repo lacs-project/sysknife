@@ -1,0 +1,83 @@
+{
+  "version": 2,
+  "meta": {
+    "surfaces": [
+      "groq/openai/gpt-oss-120b"
+    ],
+    "system_prompt_sha256": [
+      "7b6712c5df769acc1db9bf96bf2fde1ec56b69b477131549f19aea35ae9f01e3"
+    ]
+  },
+  "entries": {
+    "groq/openai/gpt-oss-120b:818a701a2655cc3f38503cc924712df0ebdda7905ab44835c388030dcad0e137": {
+      "surface": "groq/openai/gpt-oss-120b",
+      "output": {
+        "content": [
+          {
+            "ToolUse": {
+              "id": "fc_689415a2-d6c9-4e56-9bcd-9da0999072d0",
+              "call_id": null,
+              "name": "propose_plan",
+              "input": {
+                "explanation": "The user requested to install the cowsay package. AptInstall will download and install it using the system's package manager. This is a medium‑risk action because it modifies the installed package set.",
+                "steps": [
+                  {
+                    "action_name": "AptInstall",
+                    "params": "{\"package\":\"cowsay\"}",
+                    "risk_level": "medium",
+                    "summary": "Install the cowsay package via apt"
+                  }
+                ],
+                "summary": "Install the cowsay package"
+              }
+            }
+          }
+        ],
+        "stop_reason": "ToolUse"
+      },
+      "fingerprint": {
+        "system": "7b6712c5df769acc1db9bf96bf2fde1ec56b69b477131549f19aea35ae9f01e3",
+        "tools": "441079df68fb087e187a50dea515e16a5e2b3f27d21394a7776d47ff046524bb",
+        "max_tokens": 4096,
+        "messages": [
+          "70f381d68d4d27ec161cbf1731d379d04c0f8738351bb6e316c3184cda5a2e7a"
+        ]
+      }
+    },
+    "groq/openai/gpt-oss-120b:f915e6fd473f048bcd59105c4a0f012f357a5e74184921e44635f24109c2af0f": {
+      "surface": "groq/openai/gpt-oss-120b",
+      "output": {
+        "content": [
+          {
+            "ToolUse": {
+              "id": "fc_1548c33b-559c-4e7c-8dd5-d966e4b38969",
+              "call_id": null,
+              "name": "propose_plan",
+              "input": {
+                "explanation": "The user requested to update the local package lists. AptUpdate will run apt-get update to refresh the package cache without installing or removing any packages.",
+                "steps": [
+                  {
+                    "action_name": "AptUpdate",
+                    "params": "{}",
+                    "risk_level": "low",
+                    "summary": "Run apt-get update to refresh package lists"
+                  }
+                ],
+                "summary": "Refresh the APT package index"
+              }
+            }
+          }
+        ],
+        "stop_reason": "ToolUse"
+      },
+      "fingerprint": {
+        "system": "7b6712c5df769acc1db9bf96bf2fde1ec56b69b477131549f19aea35ae9f01e3",
+        "tools": "441079df68fb087e187a50dea515e16a5e2b3f27d21394a7776d47ff046524bb",
+        "max_tokens": 4096,
+        "messages": [
+          "0faaf4b1c3cb6bc7ca8dcfda04864ba3fc98bfdb6ce83ff8b245d846630278a7"
+        ]
+      }
+    }
+  }
+}

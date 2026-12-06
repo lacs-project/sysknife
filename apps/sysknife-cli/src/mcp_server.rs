@@ -1274,14 +1274,17 @@ async fn refuse_unapprovable_steps(
                 "{tx}: approval_receipt is required. Run `sysknife approve {tx}` in a terminal \
                  and pass the receipt it prints."
             )),
-            Some(mode) => match client
-                .approval_details(&TransactionId::new(tx.clone()))
-                .await
-            {
-                Ok(details) => mode.refusal(&step.action_name, &step.params, &details),
-                Err(e) => Some(format!(
-                    "{tx}: the daemon could not show its record of this transaction: {e}"
-                )),
+            Some(mode) => match mode.not_planned(tx) {
+                Some(why) => Some(why),
+                None => match client
+                    .approval_details(&TransactionId::new(tx.clone()))
+                    .await
+                {
+                    Ok(details) => mode.refusal(&step.action_name, &step.params, &details),
+                    Err(e) => Some(format!(
+                        "{tx}: the daemon could not show its record of this transaction: {e}"
+                    )),
+                },
             },
         };
         refusals.extend(why);
@@ -4359,7 +4362,30 @@ mod unattended_tests {
         .expect_err("the daemon's record is declared, but this server did not plan it");
 
         assert!(err.contains("did not plan"), "{err}");
-        assert_eq!(daemon.types(), ["approval_details"]);
+        assert!(
+            daemon.types().is_empty(),
+            "the server must not read the record of a transaction it never planned: {:?}",
+            daemon.types()
+        );
+    }
+
+    /// A transaction id the daemon has never seen gets the same answer as one it
+    /// has: this server did not plan it. Asking the daemon first answered with
+    /// "could not show its record", which names the wrong cause.
+    #[tokio::test]
+    async fn a_transaction_id_the_daemon_never_saw_is_refused_as_not_planned() {
+        let daemon = fake_daemon(&[], false);
+        let err = execute_steps_with_client(
+            daemon.client(),
+            vec![step("tx-never-planned", "GetDiskUsage", None)],
+            Some(mode(Some(MaxRisk::High))),
+        )
+        .await
+        .expect_err("nothing planned this transaction");
+
+        assert!(err.contains("did not plan"), "{err}");
+        assert!(err.contains("sysknife approve"), "{err}");
+        assert!(daemon.types().is_empty(), "{:?}", daemon.types());
     }
 
     /// A plan that fails at its second step has queued the first at the
