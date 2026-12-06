@@ -155,8 +155,8 @@ your commits; push the result with `git push --force-with-lease`.
 ### The changelog fragment
 
 `docs-and-hygiene` also asks a pull request that changes production code
-(`crates/*/src/`, `apps/*/src/`, `packages/` or `packaging/`) to add a
-`changelog.d/<slug>.md` fragment. It runs on pull requests only. Check a branch
+(`crates/*/src/`, `crates/*/proto/`, `crates/*/build.rs`, `apps/*/src/`,
+`packages/` or `packaging/`) to add a `changelog.d/<slug>.md` fragment. It runs on pull requests only. Check a branch
 before you push it, with the same two lines as for the DCO check:
 
 ```sh
