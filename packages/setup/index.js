@@ -706,12 +706,20 @@ async function main() {
       targets[i].name = sanitizeName(raw);
     }
 
-    // Deduplicate: if two targets got the same sanitized name, suffix with index
-    const seen = new Map();
+    // Deduplicate against every name already claimed. Tracking the count of the
+    // original name alone gives the second and third "vm1" the same vm1-2 key,
+    // and the mcpServers object silently keeps only one of them.
+    const used = new Set();
     for (const t of targets) {
-      const count = seen.get(t.name) ?? 0;
-      if (count > 0) { t.name = `${t.name}-${count + 1}`; }
-      seen.set(t.name, count + 1);
+      const base = t.name;
+      let name = base;
+      let suffix = 2;
+      while (used.has(name)) {
+        name = `${base}-${suffix}`;
+        suffix += 1;
+      }
+      used.add(name);
+      t.name = name;
     }
   }
 
