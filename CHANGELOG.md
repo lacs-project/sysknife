@@ -12,6 +12,16 @@ Releases before `0.2.5` predate the public launch; their notes live in the
 
 ## [Unreleased]
 
+## [0.32.1] — 2026-12-06
+
+### Changed
+
+- **Six dependencies move to their latest compatible release.** ([#905](https://github.com/lacs-project/sysknife/pull/905)) `sha2` 0.11.3, `clap` 4.6.10, `owo-colors` 4.4.2 and `rmcp` 3.12.0, plus `tauri` 2.13.0 and `tauri-build` 2.8.0 for the paused desktop shell.
+
+### Fixed
+
+- **The changelog check asks for a fragment when a pull request changes only the protobuf schema or `build.rs`.** ([#902](https://github.com/lacs-project/sysknife/pull/902)) `scripts/check_changelog_fragment.sh` counted a path as production only under `crates/*/src/`, `apps/*/src/`, `packages/` or `packaging/`, so a pull request that touched only `crates/*/proto/` or `crates/*/build.rs` passed without a release note. Both paths now count. Closes [#901](https://github.com/lacs-project/sysknife/issues/901). Thanks to [@jseiden12](https://github.com/jseiden12).
+
 ## [0.32.0] — 2026-12-06
 
 ### Added
