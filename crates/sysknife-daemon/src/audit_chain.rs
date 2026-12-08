@@ -366,6 +366,20 @@ impl AuditKey {
         hex::encode(self.signing.verifying_key().to_bytes())
     }
 
+    /// SHA-256 fingerprint of the 32 raw public key bytes, lowercase hex (#619).
+    ///
+    /// Safe to publish: it names the key without disclosing it, and unlike the
+    /// constant `CURRENT_KEY_ID` it distinguishes one host from another. This is
+    /// what `sysknife doctor` prints and what `SYSKNIFE_DAEMON_KEY` pins.
+    ///
+    /// Bare SHA-256 of the raw bytes, with no domain separator: the fingerprint is
+    /// a name for the key, and a client recomputing it from `<key>.pub` must get
+    /// the same answer without knowing anything about this crate.
+    pub fn fingerprint_hex(&self) -> String {
+        fingerprint_of_verifying_key_hex(&self.verifying_key_hex())
+            .expect("a key we hold always has a valid public half")
+    }
+
     /// Derive the bearer receipt for one immutable preview. The signature is
     /// deterministic, so a failed response delivery can be retried without
     /// storing plaintext bearer credentials in the database.
@@ -1025,6 +1039,18 @@ fn parse_verifying_key(hex_str: &str) -> Option<VerifyingKey> {
     let bytes = hex::decode(hex_str.trim()).ok()?;
     let arr: [u8; 32] = bytes.try_into().ok()?;
     VerifyingKey::from_bytes(&arr).ok()
+}
+
+/// SHA-256 fingerprint of a hex-encoded Ed25519 public key (#619), or `None` when
+/// the hex is not a 32-byte key.
+///
+/// The single definition of the fingerprint. The daemon's own key reports through
+/// [`AuditKey::fingerprint_hex`], and `sysknife audit verify` computes the
+/// fingerprint of the key file it is about to trust through this same function, so
+/// the two sides cannot drift into disagreeing about what a fingerprint is.
+pub fn fingerprint_of_verifying_key_hex(hex_str: &str) -> Option<String> {
+    let key = parse_verifying_key(hex_str)?;
+    Some(hex::encode(Sha256::digest(key.to_bytes())))
 }
 
 /// Verify a stored hex signature over a row's message. Any malformed signature
@@ -4548,6 +4574,61 @@ mod tests {
             "32-byte ed25519 public key = 64 hex chars"
         );
         assert!(hex::decode(&vk_hex).is_ok());
+    }
+
+    /// #619 — the fingerprint is a name for the public key, so it is the SHA-256 of
+    /// the *raw 32 bytes*, not of the hex string, and not a hash of the private
+    /// seed. Each of those mistakes is a plausible one-line slip and each produces a
+    /// value of the right shape, which is why they are asserted against explicitly
+    /// rather than through a round trip of the same helper.
+    #[test]
+    fn fingerprint_hex_is_the_sha256_of_the_raw_public_key_bytes() {
+        let key = fixed_key();
+        let vk_hex = key.verifying_key_hex();
+        let raw = hex::decode(&vk_hex).unwrap();
+
+        let fp = key.fingerprint_hex();
+        assert_eq!(fp.len(), 64, "sha256 hex is 64 chars: {fp}");
+        assert!(
+            fp.chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+            "lowercase hex only: {fp}"
+        );
+        // Recompute independently, with a fresh hasher over the decoded bytes.
+        assert_eq!(fp, hex::encode(Sha256::digest(&raw)));
+        // Not a hash of the hex text, and never the key itself.
+        assert_ne!(fp, hex::encode(Sha256::digest(vk_hex.as_bytes())));
+        assert_ne!(fp, vk_hex);
+        // Not a hash of the private seed, which would name the secret instead of
+        // the public half an auditor can check.
+        assert_ne!(fp, hex::encode(Sha256::digest(key.signing.as_bytes())));
+    }
+
+    #[test]
+    fn two_keys_have_different_fingerprints() {
+        let a = AuditKey::from_bytes(vec![0x11; 32]);
+        let b = AuditKey::from_bytes(vec![0x22; 32]);
+        assert_ne!(a.fingerprint_hex(), b.fingerprint_hex());
+    }
+
+    #[test]
+    fn the_shared_helper_agrees_with_the_accessor_and_rejects_junk() {
+        let key = fixed_key();
+        assert_eq!(
+            fingerprint_of_verifying_key_hex(&key.verifying_key_hex()),
+            Some(key.fingerprint_hex()),
+            "the daemon and the audit CLI must compute the same fingerprint"
+        );
+        // Same tolerance as `parse_verifying_key`: surrounding whitespace is fine,
+        // a short key or non-hex is not.
+        assert_eq!(
+            fingerprint_of_verifying_key_hex(&format!("  {}\n", key.verifying_key_hex())),
+            Some(key.fingerprint_hex())
+        );
+        assert_eq!(fingerprint_of_verifying_key_hex("not-a-key"), None);
+        assert_eq!(fingerprint_of_verifying_key_hex(""), None);
+        assert_eq!(fingerprint_of_verifying_key_hex(&"z".repeat(64)), None);
+        assert_eq!(fingerprint_of_verifying_key_hex(&"ab".repeat(31)), None);
     }
 
     #[test]

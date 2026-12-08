@@ -76,6 +76,14 @@ invalid entry rejects the entire inventory with exit code 4. Errors name the
 offending host. This command validates the file; live pin checks happen when a
 future fleet command connects.
 
+Pinning a **single** host is available today through
+[`SYSKNIFE_DAEMON_KEY`](#daemon-key-pin), which every command that talks to a
+daemon or reads an audit key honours. Per-host inventory pins — "hosts are listed
+explicitly and pinned by daemon key", where a missing pin is a refusal rather than
+a no-op success — arrive with the fleet commands that connect
+([#617](https://github.com/lacs-project/sysknife/issues/617) Phase 1,
+[#654](https://github.com/lacs-project/sysknife/issues/654)).
+
 ### `sysknife <intent>`
 
 Plan and (optionally) execute a natural-language intent.
@@ -177,7 +185,16 @@ Sample output:
   provider  anthropic
   model     claude-sonnet-4-6
   distro    fedora
+  audit key 3a7f1c9e5b2d8046f1c3a5e7b9d0f2a4c6e8b0d2f4a6c8e0b2d4f6a8c0e2b4d6
 ```
+
+The `audit key` line is the SHA-256 fingerprint of the daemon's Ed25519 audit
+public key, printed in full so it can be pasted straight into
+[`SYSKNIFE_DAEMON_KEY`](#daemon-key-pin). A daemon that does not report one (an
+older build) prints `audit key unknown (daemon reported no fingerprint)`; that
+does **not** change `doctor`'s exit code, because an older daemon is still a
+healthy setup. It only blocks a run when the pin is set, and then the pin is what
+refuses.
 
 ---
 
@@ -656,6 +673,33 @@ The same pattern applies to the other providers in the table.
 | Variable | Description |
 |---|---|
 | `SYSKNIFE_DATABASE_PATH` | SQLite audit database used by `audit export` and `audit verify`. Set this when inspecting a copied database or selecting one store on a machine with multiple deployments. |
+
+### Daemon key pin
+
+| Variable | Description |
+|---|---|
+| `SYSKNIFE_DAEMON_KEY` | Pin the audit key this host trusts: the SHA-256 fingerprint `sysknife doctor` prints as `audit key`, 64 lowercase hexadecimal characters. When set, every command that talks to a daemon or reads an audit key refuses if the key it found is a different one **or if it could not be determined at all**. Unset by default. Also settable as `[daemon] daemon_key` in `config.toml`; an explicit env var wins. |
+
+There are two ways a command learns the key it is trusting, and the pin applies to
+both:
+
+- **Daemon probe.** `doctor`, `history`, `approve`, a free-text `<intent>`, the
+  REPL and `mcp-server` ask the daemon once (`query_state`) before doing anything
+  else, and refuse with exit code `4` if the fingerprint does not match, or if the
+  daemon reported none.
+- **Key file.** The `audit` subcommands never open the daemon socket — that is what
+  makes the offline auditor path work — so they compute the fingerprint of the key
+  file the command is about to trust and compare that. A refusal here is a `cannot
+  verify` answer and exits `2`, matching `audit verify`'s documented 0/1/2 contract.
+
+**An older daemon that sends no fingerprint fails a pin. It never passes one.**
+That is the whole point: "the daemon did not answer the question" is not the same
+answer as "the key matches".
+
+`fleet hosts` and `completions` are exempt: neither opens a socket nor trusts a
+key. Per-host inventory pins are a separate concern that arrives with the fleet
+commands ([#617](https://github.com/lacs-project/sysknife/issues/617),
+[#654](https://github.com/lacs-project/sysknife/issues/654)).
 
 ### Unattended-mode consent
 

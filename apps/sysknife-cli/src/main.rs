@@ -1,6 +1,7 @@
 mod approval;
 mod cli;
 mod client;
+mod daemon_pin;
 mod distro_routing;
 mod error;
 mod fleet;
@@ -120,6 +121,95 @@ fn mcp_unattended_mode(
     )
 }
 
+/// How a command learns the key it is trusting, and therefore how the pin is
+/// enforced for it (#619).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinRequirement {
+    /// Opens no socket and trusts no key: `fleet hosts`, `completions`.
+    NotRequired,
+    /// Asks the daemon over the socket, then compares: `doctor`, `history`,
+    /// `approve`, `<intent>`, the REPL, `mcp-server`.
+    DaemonProbe,
+    /// Reads a key file and compares that: the `audit` subcommands, which never
+    /// open the daemon socket.
+    KeyFile,
+}
+
+/// Which pin mode a command needs (#619).
+///
+/// One reviewable function instead of scattered `if`s, so the exemption list is a
+/// single visible edit and the exhaustive test in `pin_requirement_tests` can hold
+/// it. Every arm says *why*: "no socket, no key" is the only reason to be exempt.
+pub(crate) fn pin_requirement(command: Option<&Command>) -> PinRequirement {
+    match command {
+        // The REPL opens the socket on the first turn, so it is pinned like any
+        // other run.
+        None => PinRequirement::DaemonProbe,
+
+        // One `query_state` round trip, then compare.
+        Some(Command::Doctor) => PinRequirement::DaemonProbe,
+        Some(Command::History(_)) => PinRequirement::DaemonProbe,
+        Some(Command::Approve { .. }) => PinRequirement::DaemonProbe,
+        Some(Command::McpServer) => PinRequirement::DaemonProbe,
+        Some(Command::Intent(_)) => PinRequirement::DaemonProbe,
+
+        // The `audit` subcommands read the local store and a local key file. They
+        // never open the daemon socket — that is what makes the offline auditor
+        // path (`--from`, `--pubkey`) work at all — so a probe is both impossible
+        // and wrong here. The fingerprint is computed from the key each command is
+        // about to trust, which is exactly what the issue's `.pub` scenario needs.
+        // `Export` is included because it loads the key too.
+        Some(Command::Audit { .. }) => PinRequirement::KeyFile,
+
+        // No socket, no key trusted.
+        Some(Command::Fleet { .. }) => PinRequirement::NotRequired,
+        Some(Command::Completions { .. }) => PinRequirement::NotRequired,
+    }
+}
+
+/// Enforce the daemon-probe half of the pin (#619), before the subcommand runs.
+///
+/// Returns immediately when no pin is set, so an unpinned run pays exactly one
+/// environment read and no I/O. Otherwise it makes one `query_state` round trip and
+/// maps the verdict onto the exit-4 errors — a refusal here happens *before* the
+/// subcommand has asked the daemon to do anything, which is the only point at which
+/// a refusal is worth having.
+async fn enforce_daemon_pin(
+    socket: &crate::client::SocketTarget,
+) -> Result<(), crate::error::CliError> {
+    use crate::daemon_pin::{check_pin, pin_from_env, Pin};
+
+    let Some(pin) = pin_from_env() else {
+        return Ok(());
+    };
+
+    // A pin that is not a fingerprint cannot be compared, so do not dial the
+    // daemon to find that out: report it, and let nothing reach the socket.
+    if matches!(check_pin(Some(&pin), None), Pin::Malformed { .. }) {
+        return Err(crate::error::CliError::DaemonKeyPinMalformed { value: pin });
+    }
+
+    // `audit_key_fingerprint` is a blocking sync call, so it goes on the blocking
+    // pool — the same shape `run_doctor` uses.
+    let client = crate::client::DaemonClient::new(socket.clone());
+    let reported = tokio::task::spawn_blocking(move || client.audit_key_fingerprint())
+        .await
+        .map_err(|e| crate::error::CliError::ConfigOrDaemon(format!("pin probe join: {e}")))?;
+
+    match check_pin(Some(&pin), reported.as_deref()) {
+        Pin::Matches | Pin::NotPinned => Ok(()),
+        Pin::Mismatch { expected, actual } => {
+            Err(crate::error::CliError::DaemonKeyMismatch { expected, actual })
+        }
+        Pin::Unreported { expected } => {
+            Err(crate::error::CliError::DaemonKeyUnreported { expected })
+        }
+        // Ruled out above; kept explicit so a future edit to the order cannot turn
+        // an uncomparable pin into a pass.
+        Pin::Malformed { value } => Err(crate::error::CliError::DaemonKeyPinMalformed { value }),
+    }
+}
+
 async fn dispatch(
     cli: &Cli,
     socket: crate::client::SocketTarget,
@@ -141,6 +231,17 @@ async fn dispatch(
     // run in this mode is never quiet.
     if consent.is_granted() && !cli.dry_run {
         crate::unattended::warn_and_pause().await;
+    }
+
+    // The daemon-key pin (#619) is checked here, after the consent gate and before
+    // any subcommand runs. Two reasons for this position rather than inside each
+    // command: a refusal must happen before the daemon is asked to do anything, and
+    // the mode a command needs is one reviewable decision (`pin_requirement`) rather
+    // than a fact each arm has to remember. The `KeyFile` mode is a no-op here — the
+    // `audit` subcommands check in place, because they never open this socket.
+    match pin_requirement(cli.command.as_ref()) {
+        PinRequirement::DaemonProbe => enforce_daemon_pin(&socket).await?,
+        PinRequirement::NotRequired | PinRequirement::KeyFile => {}
     }
 
     match &cli.command {
@@ -223,6 +324,144 @@ fn build_run_opts(cli: &Cli, socket: crate::client::SocketTarget) -> RunOpts {
         step_by_step: cli.step_by_step,
         skip_approval: crate::cli::UnattendedConsent::from_env(cli.dangerously_skip_approval)
             .is_granted(),
+    }
+}
+
+#[cfg(test)]
+mod pin_requirement_tests {
+    use super::*;
+
+    /// #619 — one assertion per `Command` variant.
+    ///
+    /// The exemption list is a security decision, not a tidy-up: every arm that
+    /// says `NotRequired` is a command that will never notice a swapped daemon.
+    /// A new subcommand therefore has to be given a mode here before it compiles,
+    /// which is the only thing that stops `NotRequired` from spreading by default.
+    ///
+    /// `Intent` is built through clap rather than the enum so the assertion also
+    /// covers the external-subcommand path real words take.
+    #[test]
+    fn every_command_has_a_deliberate_pin_mode() {
+        use crate::cli::{AuditCheckpointArgs, AuditCommand, AuditExportArgs, AuditVerifyArgs};
+        use crate::cli::{FleetCommand, HistoryArgs};
+
+        let audit = |command: AuditCommand| Some(Command::Audit { command });
+        let cases: Vec<(Option<Command>, PinRequirement)> = vec![
+            (None, PinRequirement::DaemonProbe),
+            (Some(Command::Doctor), PinRequirement::DaemonProbe),
+            (
+                Some(Command::History(HistoryArgs {
+                    status: None,
+                    action: None,
+                    since: None,
+                    limit: 20,
+                })),
+                PinRequirement::DaemonProbe,
+            ),
+            (
+                Some(Command::Approve {
+                    transaction_id: "tx-1".into(),
+                    full: false,
+                }),
+                PinRequirement::DaemonProbe,
+            ),
+            (Some(Command::McpServer), PinRequirement::DaemonProbe),
+            (
+                audit(AuditCommand::Verify(AuditVerifyArgs {
+                    from: None,
+                    json: false,
+                    pubkey: None,
+                })),
+                PinRequirement::KeyFile,
+            ),
+            (
+                audit(AuditCommand::Verify(AuditVerifyArgs {
+                    from: Some("/tmp/export.json".into()),
+                    json: false,
+                    pubkey: Some("/tmp/audit-key.pub".into()),
+                })),
+                PinRequirement::KeyFile,
+            ),
+            (
+                audit(AuditCommand::Checkpoint(AuditCheckpointArgs {
+                    db: Some("postgres://example/db".into()),
+                })),
+                PinRequirement::KeyFile,
+            ),
+            (
+                audit(AuditCommand::Export(AuditExportArgs {
+                    since: None,
+                    limit: None,
+                })),
+                PinRequirement::KeyFile,
+            ),
+            (
+                Some(Command::Fleet {
+                    command: FleetCommand::Hosts {
+                        inventory: "/tmp/inventory.toml".into(),
+                    },
+                }),
+                PinRequirement::NotRequired,
+            ),
+            (
+                Some(Command::Completions {
+                    shell: clap_complete::Shell::Bash,
+                }),
+                PinRequirement::NotRequired,
+            ),
+        ];
+
+        for (command, expected) in cases {
+            let label = format!("{command:?}");
+            assert_eq!(
+                pin_requirement(command.as_ref()),
+                expected,
+                "wrong pin mode for {label}"
+            );
+        }
+
+        // The external-subcommand path real intent words take.
+        let cli = Cli::try_parse_from(["sysknife", "check", "disk", "usage"]).unwrap();
+        assert_eq!(
+            pin_requirement(cli.command.as_ref()),
+            PinRequirement::DaemonProbe,
+            "free-text intents open the socket and must be pinned"
+        );
+    }
+
+    /// Only two commands may skip the pin, and both must genuinely open no socket
+    /// and trust no key. Spelled out as a list so widening it is a visible edit.
+    #[test]
+    fn the_exemptions_are_exactly_the_commands_that_trust_no_key() {
+        let all_commands = [
+            (None, "repl"),
+            (Some(Command::Doctor), "doctor"),
+            (
+                Some(Command::Fleet {
+                    command: crate::cli::FleetCommand::Hosts {
+                        inventory: "/tmp/i.toml".into(),
+                    },
+                }),
+                "fleet hosts",
+            ),
+            (
+                Some(Command::Completions {
+                    shell: clap_complete::Shell::Bash,
+                }),
+                "completions",
+            ),
+            (Some(Command::McpServer), "mcp-server"),
+        ];
+        let exempt: Vec<&str> = all_commands
+            .iter()
+            .filter(|(c, _)| pin_requirement(c.as_ref()) == PinRequirement::NotRequired)
+            .map(|(_, name)| *name)
+            .collect();
+        assert_eq!(
+            exempt,
+            ["fleet hosts", "completions"],
+            "only commands that open no socket and trust no key are exempt"
+        );
     }
 }
 

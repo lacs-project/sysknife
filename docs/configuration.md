@@ -37,6 +37,13 @@ socket   = "/run/sysknife/daemon.sock"
 # Production deployments should switch to [storage] backend = "postgres"
 # (see below).
 database = "/var/lib/sysknife/daemon.sqlite"
+# Optional: pin the audit key this host trusts. Paste the SHA-256
+# fingerprint `sysknife doctor` prints as `audit key`. When set, every
+# command that talks to the daemon or reads an audit key refuses if the
+# key it found differs -- or if the daemon reports none at all (an older
+# daemon never passes a pin). One pin per host; per-host inventory pins
+# arrive with the fleet commands (#617/#654).
+# daemon_key = "3a7f1c9e5b2d8046f1c3a5e7b9d0f2a4c6e8b0d2f4a6c8e0b2d4f6a8c0e2b4d6"
 
 # ─── [llm] ───────────────────────────────────────────────────────────
 [llm]
@@ -116,6 +123,7 @@ file's section.field path.
 | `SYSKNIFE_AUDIT_KEY_PATH` | `<db_dir>/audit-key` | Ed25519 signing key path for the audit chain (daemon, CLI/MCP: e.g. `audit verify`, `audit checkpoint`, `doctor`) |
 | `SYSKNIFE_CHECKPOINT_DB` | `[audit] checkpoint_db` in config.toml | Postgres URL of the external checkpoint-anchor database. Used by the daemon's periodic anchoring and by `audit checkpoint` / `audit verify`. Can also be set as `[audit] checkpoint_db` in config.toml; an explicit env var wins. Note that each process reads its own config.toml (resolved from `XDG_CONFIG_HOME`/`HOME`): the packaged daemon (`User=sysknife`) reads `/var/lib/sysknife/.config/sysknife/config.toml`, while a `sudo` CLI run under the default `env_reset` reads root's — set the key in both, or use the env var per process |
 | `SYSKNIFE_SOCKET` | falls back to the same default as `SYSKNIFE_LISTEN_URI` | CLI / MCP daemon address |
+| `SYSKNIFE_DAEMON_KEY` | — | Pin the audit key this host trusts: the SHA-256 fingerprint `sysknife doctor` prints as `audit key` (64 lowercase hex). When set, commands that talk to a daemon or read an audit key refuse a different key **or no fingerprint at all** — an older daemon never passes a pin. Also `[daemon] daemon_key`; an explicit env var wins. Exit `4` for the daemon-probe commands, exit `2` for `audit` |
 | `SYSKNIFE_TOKEN` | — | Vsock auth token (when daemon runs in a VM) |
 | `SYSKNIFE_TOKEN_ROLE` | `Dev` | `CallerRole` granted to a vsock caller that presents `SYSKNIFE_TOKEN`. An unrecognised value fails closed to `Observer` (read-only) with a warning rather than granting the mutating tier on a typo |
 | `SYSKNIFE_ACTION_TIMEOUT_SECS` | `7200` (2 hours) | Backstop before the daemon kills a running action. Deliberately generous: a release upgrade or an OSTree rebase legitimately runs for tens of minutes, and killing a half-finished package transaction is worse than waiting. A non-numeric or zero value is ignored with a warning |

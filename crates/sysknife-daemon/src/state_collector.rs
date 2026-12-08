@@ -26,6 +26,19 @@ pub struct CollectedState {
     /// warns against exposing it). `None` when `/etc/machine-id` is unreadable.
     #[serde(default)]
     pub machine_id_hash: Option<String>,
+    /// SHA-256 fingerprint of the daemon's 32-byte Ed25519 audit public key, hex
+    /// (#619). `sysknife doctor` prints it and `SYSKNIFE_DAEMON_KEY` pins it.
+    ///
+    /// `machine_id_hash` cannot do this job: two hosts cloned from one image share
+    /// a machine-id, so it cannot tell their audit keys apart. The key fingerprint
+    /// names the key itself, which is what a client is about to trust.
+    ///
+    /// `Option` on the wire only. A running daemon always has a key — it refuses to
+    /// start without one — so this is `Some` from every current daemon; `None` is
+    /// what an *older* daemon omits, and a pinned client must treat absence as a
+    /// failure rather than a match.
+    #[serde(default)]
+    pub audit_key_fingerprint: Option<String>,
 }
 
 /// Domain-separated hash of the local `/etc/machine-id`, or `None` if it cannot
@@ -183,6 +196,10 @@ pub fn collect_state(runner: &dyn CommandRunner) -> Result<CollectedState, Colle
         containers,
         users,
         machine_id_hash: machine_id_hash(),
+        // Collection has no access to the audit key; the dispatcher stamps the
+        // fingerprint from `DaemonState`, exactly as it already stamps
+        // `host_distro` (see `handle_query_state`).
+        audit_key_fingerprint: None,
     })
 }
 
@@ -516,6 +533,7 @@ mod tests {
             containers: vec!["dev-box".to_string()],
             users: vec!["alice".to_string()],
             machine_id_hash: Some("deadbeef".to_string()),
+            audit_key_fingerprint: Some("c0ffee".to_string()),
         };
 
         let json = serde_json::to_string(&state).unwrap();
@@ -523,8 +541,13 @@ mod tests {
         assert_eq!(state, restored);
         let mut old = serde_json::to_value(&state).unwrap();
         old.as_object_mut().unwrap().remove("host_distro");
+        // An older daemon does not send the fingerprint at all (#619). The field
+        // has to deserialize to `None` so the *client* — not a parse error — is
+        // what decides a pinned run must fail.
+        old.as_object_mut().unwrap().remove("audit_key_fingerprint");
         let old: CollectedState = serde_json::from_value(old).unwrap();
         assert_eq!(old.host_distro, None);
+        assert_eq!(old.audit_key_fingerprint, None);
     }
 
     #[test]

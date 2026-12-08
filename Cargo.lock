@@ -4818,6 +4818,7 @@ dependencies = [
  "sqlx-core",
  "sqlx-postgres",
  "strip-ansi-escapes",
+ "subtle",
  "sysknife-brain",
  "sysknife-core",
  "sysknife-daemon",

@@ -542,6 +542,13 @@ The doctor is also the fastest way to confirm that an env var or
 `(auto: ...)` but you expected `(SYSKNIFE_OLLAMA_THINK=false)`, your
 override didn't reach the process.
 
+This harness doctor is not the product's `sysknife doctor`. The product command is
+what prints the daemon's `audit key` fingerprint, and that value is what
+`SYSKNIFE_DAEMON_KEY` pins (#619): once a pin is set, every command that talks to
+the daemon or reads an audit key refuses a different key, and refuses a daemon that
+reports none at all. A pin problem therefore shows up as a red `daemon` line above
+rather than as a new check.
+
 ## 12. Snapshots are your friend
 
 First-time provisioning takes 30–60 minutes (mostly waiting for the

@@ -42,6 +42,15 @@ pub struct DaemonState {
     /// Strict host identity used to enforce the documented support matrix at
     /// preview and execution boundaries.
     pub host_distro: Option<sysknife_core::distro::DistroId>,
+    /// SHA-256 fingerprint of the audit public key, hex (#619). Reported on
+    /// `query_state` so a client can pin the key it is trusting and `sysknife
+    /// doctor` can print it to paste into `SYSKNIFE_DAEMON_KEY`.
+    ///
+    /// A `String` rather than an `Option`: the daemon refuses to start without a
+    /// usable audit key (`AuditKeyError` is fatal in `main.rs`), so there is no
+    /// "unknown" state to represent here. The `Option` exists only on the wire, to
+    /// describe what an *older* daemon omits.
+    pub audit_key_fingerprint: String,
     /// Optional external audit-log forwarder. `None` when no `[audit.forward]`
     /// sink is configured; events recorded by the dispatcher are then only
     /// written to the local hash-chained store.
@@ -132,6 +141,10 @@ impl DaemonState {
         let key_path = crate::audit_chain::resolve_audit_key_path(&config.database_path);
         let audit_key = Arc::new(crate::audit_chain::AuditKey::load_or_generate(&key_path)?);
         let request_hash_key = Arc::new(audit_key.request_hash_key());
+        // Read the fingerprint before the `Arc` is moved into the store: it is the
+        // same key material the chain is signed with, so the value reported on the
+        // wire and the key that signs rows can never diverge.
+        let audit_key_fingerprint = audit_key.fingerprint_hex();
         let store = TransactionStore::open_with_key(&config.database_path, audit_key)?;
         let audit: Arc<dyn AuditStore> = Arc::new(SqliteStore::new(store));
         Ok(Self {
@@ -140,6 +153,7 @@ impl DaemonState {
             request_hash_key,
             policy,
             host_distro: sysknife_core::distro::detect().ok(),
+            audit_key_fingerprint,
             forwarder,
             running_exclusive: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -164,6 +178,7 @@ impl DaemonState {
             request_hash_key: Arc::new(audit_key.request_hash_key()),
             policy,
             host_distro: sysknife_core::distro::detect().ok(),
+            audit_key_fingerprint: audit_key.fingerprint_hex(),
             forwarder,
             running_exclusive: Arc::new(Mutex::new(HashMap::new())),
         }
