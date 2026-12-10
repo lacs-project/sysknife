@@ -616,21 +616,55 @@ impl DaemonClient {
             .map(String::from)
     }
 
-    /// Best-effort read of the daemon's audit-key fingerprint (#619). Same
-    /// tolerance as `machine_id_hash`: unreachable socket, timeout, old daemon or a
-    /// stray empty string all yield None, and the caller then fails closed because a
-    /// pinned run may not proceed without an answer.
-    pub fn audit_key_fingerprint(&self) -> Option<String> {
-        let mut stream = self.connect_sync().ok()?;
+    /// Read the daemon's audit-key fingerprint for the pin (#619).
+    ///
+    /// The two outcomes are deliberately different, because they send an operator
+    /// to different fixes:
+    ///
+    /// * `Err` — the exchange itself failed (connect, write, read, or a reply that
+    ///   is not a `state_response`). The caller reports the daemon as unreachable.
+    /// * `Ok(None)` — the daemon answered and did not report a fingerprint: an
+    ///   older build, or an empty field. This is the trap `check_pin` fails on.
+    ///
+    /// Collapsing both into `None`, as this first did, made `doctor` diagnose a
+    /// stopped daemon as "an older daemon … or unset the pin" — the wrong message,
+    /// with advice that switches the guard off.
+    pub fn audit_key_fingerprint(&self) -> Result<Option<String>, PlanningError> {
+        let mut stream = self.connect_sync()?;
         let req = serde_json::to_vec(&serde_json::json!({
             "type": "query_state",
             "request_id": "cli-audit-key-fingerprint"
         }))
-        .ok()?;
-        stream.write_frame(&req).ok()?;
-        let raw = stream.read_frame().ok()?;
-        let resp: Value = serde_json::from_slice(&raw).ok()?;
-        fingerprint_field(resp.get("state")?)
+        .map_err(|e| PlanningError::StateUnavailable(format!("serialize: {e}")))?;
+        stream
+            .write_frame(&req)
+            .map_err(|e| PlanningError::StateUnavailable(format!("send: {e}")))?;
+        let raw = stream
+            .read_frame()
+            .map_err(|e| PlanningError::StateUnavailable(format!("recv: {e}")))?;
+        let resp: Value = serde_json::from_slice(&raw)
+            .map_err(|e| PlanningError::StateUnavailable(format!("parse: {e}")))?;
+        // A daemon that answered with an error, or with no state object at all,
+        // did not decline to report a fingerprint — the probe never got that far.
+        match resp["type"].as_str() {
+            Some("state_response") => {}
+            Some("error_response") => {
+                return Err(PlanningError::StateUnavailable(format!(
+                    "daemon error: {}",
+                    resp["message"].as_str().unwrap_or("no message")
+                )))
+            }
+            other => {
+                return Err(PlanningError::StateUnavailable(format!(
+                    "unexpected response type: {}",
+                    other.unwrap_or("none")
+                )))
+            }
+        }
+        let state = resp.get("state").ok_or_else(|| {
+            PlanningError::StateUnavailable("missing state in query_state reply".into())
+        })?;
+        Ok(fingerprint_field(state))
     }
 
     fn query_action_inner(

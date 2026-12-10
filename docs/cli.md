@@ -701,6 +701,14 @@ key. Per-host inventory pins are a separate concern that arrives with the fleet
 commands ([#617](https://github.com/lacs-project/sysknife/issues/617),
 [#654](https://github.com/lacs-project/sysknife/issues/654)).
 
+**What the pin protects against, and what it does not.** It answers "is the key on
+the other end of this socket the one I trust", which catches a swapped socket path
+or a second tunnel pointing at a different host. It is neither TLS nor peer
+authentication: the daemon reports its own fingerprint and that value is public, so
+a listener that echoes the right fingerprint satisfies the pin while running a
+different key. Treat it as identifying the host you meant to reach, not as proof that
+the host is honest.
+
 ### Unattended-mode consent
 
 | Variable | Value | Meaning |

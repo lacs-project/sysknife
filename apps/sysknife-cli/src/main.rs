@@ -158,8 +158,16 @@ pub(crate) fn pin_requirement(command: Option<&Command>) -> PinRequirement {
         // path (`--from`, `--pubkey`) work at all — so a probe is both impossible
         // and wrong here. The fingerprint is computed from the key each command is
         // about to trust, which is exactly what the issue's `.pub` scenario needs.
-        // `Export` is included because it loads the key too.
-        Some(Command::Audit { .. }) => PinRequirement::KeyFile,
+        Some(Command::Audit { command }) => match command {
+            crate::cli::AuditCommand::Verify(_) | crate::cli::AuditCommand::Checkpoint(_) => {
+                PinRequirement::KeyFile
+            }
+            // `export` reads rows and signs nothing, so it loads no key and there is
+            // no key to check. Classifying it here is what keeps this function
+            // matching what the code does, rather than what the first draft of the
+            // comment claimed.
+            crate::cli::AuditCommand::Export(_) => PinRequirement::NotRequired,
+        },
 
         // No socket, no key trusted.
         Some(Command::Fleet { .. }) => PinRequirement::NotRequired,
@@ -192,9 +200,15 @@ async fn enforce_daemon_pin(
     // `audit_key_fingerprint` is a blocking sync call, so it goes on the blocking
     // pool — the same shape `run_doctor` uses.
     let client = crate::client::DaemonClient::new(socket.clone());
-    let reported = tokio::task::spawn_blocking(move || client.audit_key_fingerprint())
+    let probe = tokio::task::spawn_blocking(move || client.audit_key_fingerprint())
         .await
         .map_err(|e| crate::error::CliError::ConfigOrDaemon(format!("pin probe join: {e}")))?;
+    // A failed exchange is the daemon being unreachable, not an older daemon that
+    // reported nothing. Routing it to the error a socket failure produces
+    // everywhere else keeps `doctor` telling the truth when the daemon is down;
+    // the alternative reads "an older daemon … or unset the pin", which sends the
+    // operator to the wrong fix and invites them to switch the guard off.
+    let reported = probe.map_err(|e| crate::error::CliError::ConfigOrDaemon(e.to_string()))?;
 
     match check_pin(Some(&pin), reported.as_deref()) {
         Pin::Matches | Pin::NotPinned => Ok(()),
@@ -393,7 +407,7 @@ mod pin_requirement_tests {
                     since: None,
                     limit: None,
                 })),
-                PinRequirement::KeyFile,
+                PinRequirement::NotRequired,
             ),
             (
                 Some(Command::Fleet {

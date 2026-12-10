@@ -249,6 +249,56 @@ fn a_malformed_pin_refuses_without_dialling_the_daemon_at_all() {
     );
 }
 
+/// A daemon that is not there is an unreachable daemon, not an older one.
+///
+/// The probe used to flatten every failure into "reported nothing", so with the
+/// daemon down a pinned run said "an older daemon … or unset the pin" — the wrong
+/// diagnosis, and advice that switches the guard off. The transport error must keep
+/// the socket in the message.
+#[test]
+fn a_pinned_run_against_a_missing_daemon_reports_it_as_unreachable() {
+    // Nothing is listening on this path: bind a socket to get a directory, then
+    // remove it, so the client gets ENOENT rather than a stale listener.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    drop(listener);
+    std::fs::remove_file(&socket).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_sysknife"))
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("XDG_DATA_HOME", dir.path())
+        .env("SYSKNIFE_SOCKET", &socket)
+        .env("SYSKNIFE_LLM_PROVIDER", "ollama")
+        .env("SYSKNIFE_LLM_MODEL", "test")
+        .env("SYSKNIFE_OLLAMA_URL", "http://127.0.0.1:1")
+        .env("SYSKNIFE_DAEMON_KEY", FINGERPRINT)
+        .arg("doctor")
+        .output()
+        .expect("the sysknife binary runs");
+
+    let stderr = stderr_of(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "a pinned run against a dead daemon still exits 4. stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&socket.display().to_string()),
+        "the error must name the socket it could not reach:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("older daemon") && !stderr.contains("no audit-key fingerprint"),
+        "a stopped daemon must not be reported as an old one:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("unset the pin"),
+        "advice that disables the guard is wrong when the daemon is simply down:\n{stderr}"
+    );
+}
+
 #[test]
 fn an_unset_pin_costs_no_extra_round_trip() {
     let daemon = FakeDaemon::start(Reported::Fingerprint(FINGERPRINT));

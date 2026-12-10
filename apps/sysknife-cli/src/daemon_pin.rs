@@ -141,15 +141,14 @@ pub(crate) fn check_key_file_pin(pin: Option<&str>, key_hex: &str, source: &str)
              {PIN_ENV}: {expected}\n  key file fingerprint: {actual}\n\
              Unset {PIN_ENV}, or point --pubkey at the pinned host's <audit-key>.pub."
         )),
-        // Not reachable through `check_key_file_pin`'s own call above — the
-        // fingerprint it passes is always `Some` — but a key file whose
-        // fingerprint were missing would be exactly the trap, so say so rather
-        // than fall through to a pass.
-        Pin::Unreported { expected } => Some(format!(
-            "{PIN_ENV} is set but the fingerprint of the audit key at {source} could not be \
-             established.\n  {PIN_ENV}: {expected}\n\
-             Unset {PIN_ENV}, or check that {source} holds a 32-byte Ed25519 public key."
-        )),
+        // `check_pin` returns this only when `reported` is absent or blank. The
+        // value passed here is a fingerprint this process just computed, which is
+        // always 64 hexadecimal characters, so the arm cannot be reached — and it
+        // stays a panic rather than a pass so widening `check_pin` later cannot
+        // quietly turn the trap into a bypass on this path.
+        Pin::Unreported { .. } => {
+            unreachable!("check_key_file_pin always supplies a computed fingerprint")
+        }
         Pin::Malformed { value } => Some(format!(
             "{PIN_ENV} is not a fingerprint: expected 64 lowercase hexadecimal \
              characters, got {value:?}.\nUnset {PIN_ENV}, or set it to the value \
