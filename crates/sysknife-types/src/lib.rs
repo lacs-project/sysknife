@@ -273,6 +273,8 @@ pub const KNOWN_ACTION_NAMES: &[&str] = &[
     "GrubSetKargs",
     // Ubuntu / reboot
     "CheckPendingReboot",
+    // Ubuntu / needrestart
+    "NeedrestartList",
     // Cross-distro / resolvectl (systemd-resolved)
     "ResolvectlStatus",
     "ResolvectlSetDns",

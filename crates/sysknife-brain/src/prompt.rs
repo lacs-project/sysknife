@@ -851,7 +851,7 @@ const DEBIAN_RISK_TABLES: &str = r#"
 
 AptUpdate, AptSearch, AptListInstalled, AptShow,
 AptListUpgradable, AptHistoryList, GetAptPins,
-CheckPendingReboot,
+CheckPendingReboot, NeedrestartList,
 SnapList, SnapInfo,
 UfwStatus, NetplanGetConfig,
 GrubGetKargs,
@@ -900,6 +900,7 @@ const DEBIAN_SELECTION_RULES: &str = r#"
   `AptInstall` does not lift a hold and `AptUpgrade` skips held packages, so proposing either for "let nginx be upgraded again" leaves the hold in place and does nothing the user asked for. This is the same pair as `SnapHold` / `SnapUnhold`, one package manager over.
   Pinning to a *named* version or release is a different action — `SetAptPin` — because it writes an apt preferences rule rather than a hold flag.
 - `CheckPendingReboot` checks `/var/run/reboot-required` — LOW, read-only. Use for "do I need to reboot?", "is a reboot pending?".
+- `NeedrestartList` asks needrestart, in list-only batch mode, which services, containers and user sessions are running outdated binaries, and whether a newer kernel is waiting for a reboot — LOW, read-only, restarts nothing. Use for "which services need a restart?", "what is still running old code after the upgrade?". Do NOT answer those with `RestartService` or `AptUpgrade`. It fails with "needrestart is not installed" when the package is absent, and refuses to run a needrestart older than the patched version for the release; say so rather than reading either as nothing to restart.
 - `AddPpa` adds a Launchpad PPA — HIGH: it adds a third-party signing key and package source, so everything installed afterwards is trusted from it. `RemovePpa` removes one — MEDIUM. Param: `name` in `<user>/<ppa>` format (e.g. `"deadsnakes/ppa"`). Requires `software-properties-common` at runtime.
 - `GrubGetKargs` reads the current GRUB kernel command line — LOW, read-only.
 - `GrubSetKargs` edits `GRUB_CMDLINE_LINUX_DEFAULT` and runs `update-grub` — HIGH. Requires reboot. Use params `append` (list of args to add) and/or `delete` (list of args to remove).
@@ -938,6 +939,7 @@ const DEBIAN_COUNTERINTUITIVE: &str = r#"
 - `AptListUpgradable` is LOW — read-only query that lists available upgrades without applying them.
 - `AptHistoryList` is LOW — read-only audit of the apt transaction log.
 - `CheckPendingReboot` is LOW — reads a sentinel file, no system mutation.
+- `NeedrestartList` is LOW — it runs needrestart as root, but in list-only batch mode, which never restarts anything.
 - `GrubGetKargs` is LOW — read-only file inspection, no changes.
 - `GrubSetKargs` is HIGH — modifies the GRUB kernel command line; incorrect args can prevent boot.
 - `AddPpa` is HIGH and `RemovePpa` is MEDIUM — adding a third-party apt source is the supply-chain vector; removing one closes it.
@@ -963,7 +965,7 @@ const DEBIAN_PARAMS: &str = r#"
 ## Debian-specific action parameters
 
 **No params** — use `{}`: AptUpdate, AptAutoremove, AptListInstalled,
-AptListUpgradable, AptHistoryList, CheckPendingReboot,
+AptListUpgradable, AptHistoryList, CheckPendingReboot, NeedrestartList,
 GrubGetKargs,
 UfwEnable, UfwDisable, UfwReset, DistroboxList, NetplanGetConfig,
 NetplanApply, NetplanGenerate,
@@ -1471,6 +1473,7 @@ mod tests {
             "GrubGetKargs",
             "GrubSetKargs",
             "CheckPendingReboot",
+            "NeedrestartList",
             // Tier 2 Ubuntu-only
             "AppArmorStatus",
             "AppArmorEnforce",

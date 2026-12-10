@@ -261,6 +261,12 @@ Every row is derived from the live code: the command from each action's `ActionS
 |---|---|---|---|---|---|---|
 | `CheckPendingReboot` | `bash -c "if test -f /var/run/reboot-required; then cat /var/run/reboot-required; cat /var/run/reboot-required.pkgs 2>/dev/null; true; else echo 'No reboot required.'; fi"` | Low | Ubuntu | – | – | check whether a reboot is pending (/var/run/reboot-required) — no params; Ubuntu only; read-only |
 
+## needrestart
+
+| Action | Command | Risk | Distro | Rb | Ro | Description |
+|---|---|---|---|---|---|---|
+| `NeedrestartList` | `sudo /usr/sbin/needrestart -b -r l` | Low | Ubuntu | – | – | list services, containers and user sessions running outdated binaries, plus the kernel status, from needrestart in list-only batch mode; restarts nothing — no params; Ubuntu only; read-only; fails with "needrestart is not installed" when the package is absent, and refuses a needrestart older than the patched version for the Ubuntu release |
+
 ## AppArmor
 
 | Action | Command | Risk | Distro | Rb | Ro | Description |
@@ -401,4 +407,4 @@ Every row is derived from the live code: the command from each action's `ActionS
 
 ---
 
-_194 actions have an `ActionSpec` and are tabled above. The full catalogue (`KNOWN_ACTION_NAMES`) also includes `ListJobHistory`, which the dispatcher handles before the executor, for **195** total._
+_195 actions have an `ActionSpec` and are tabled above. The full catalogue (`KNOWN_ACTION_NAMES`) also includes `ListJobHistory`, which the dispatcher handles before the executor, for **196** total._

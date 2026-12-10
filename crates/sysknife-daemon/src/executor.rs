@@ -1,7 +1,7 @@
 use crate::actions::{
     apparmor, apt, apt_preferences, auditd, certbot, cloudinit, containers, deployment, distrobox,
     fail2ban, filesystem, flatpak, grub, identity, journald, layering, livepatch, logging, lvm,
-    mounts, multipass, netplan, network, package_repos, pam, ppa, processes, reboot,
+    mounts, multipass, needrestart, netplan, network, package_repos, pam, ppa, processes, reboot,
     release_upgrade, resolvectl, services, snap, ssh, sudoers, sysctl, system_info, toolbox,
     ubuntu_pro, ufw, users,
     validate::{
@@ -81,6 +81,22 @@ pub enum ExecutorError {
 
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+
+    /// The host failed a check made before the action ran (the tool is not
+    /// installed, or is a version the daemon will not run as root), so nothing
+    /// ran. An error rather than an empty result: "nothing to report" and
+    /// "could not check" are different answers (#681).
+    #[error("{0}")]
+    Precondition(String),
+
+    /// The child printed more than the action reads. The output is refused
+    /// rather than passed on truncated.
+    #[error("{action} printed more than {limit} bytes on {stream}; the output was not used")]
+    OutputTooLarge {
+        action: &'static str,
+        stream: &'static str,
+        limit: usize,
+    },
 
     /// The action outran its deadline and could not be confirmed stopped.
     ///
@@ -185,7 +201,9 @@ pub async fn execute_spec_with_options(
     progress: Option<UnboundedSender<String>>,
 ) -> Result<ExecutionOutput, ExecutorError> {
     if let Some(progress) = progress {
-        if spec.action_name == "UnattendedUpgradesStatus" || spec.action_name == "ProSecurityStatus"
+        if spec.action_name == "UnattendedUpgradesStatus"
+            || spec.action_name == "ProSecurityStatus"
+            || spec.action_name == "NeedrestartList"
         {
             let output = execute_buffered_spec(spec, timeout).await?;
             for line in output.stdout.lines().filter(|line| !line.is_empty()) {
@@ -704,6 +722,7 @@ fn allowed_action_params(action_name: &str) -> Option<&'static [&'static str]> {
         | "SnapList"
         | "GrubGetKargs"
         | "CheckPendingReboot"
+        | "NeedrestartList"
         | "UfwEnable"
         | "UfwDisable"
         | "UfwReset"
@@ -1792,6 +1811,9 @@ pub fn build_action_spec(action_name: &str, params: &Value) -> Result<ActionSpec
         // ── reboot ────────────────────────────────────────────────────────
         "CheckPendingReboot" => Ok(reboot::check_pending_reboot()),
 
+        // ── needrestart ──────────────────────────────────────────────────
+        "NeedrestartList" => Ok(needrestart::needrestart_list()),
+
         // ── ufw ──────────────────────────────────────────────────────────
         "UfwEnable" => Ok(ufw::ufw_enable()),
         "UfwDisable" => Ok(ufw::ufw_disable()),
@@ -2061,10 +2083,192 @@ pub async fn execute_spec(spec: &ActionSpec) -> Result<ExecutionOutput, Executor
     execute_buffered_spec(spec, None).await
 }
 
+/// Where the `NeedrestartList` preflight reads host facts. The daemon uses
+/// [`NeedrestartHost::SYSTEM`]; tests point both paths at fixtures.
+struct NeedrestartHost<'a> {
+    os_release: &'a str,
+    dpkg_admindir: &'a str,
+}
+
+impl NeedrestartHost<'static> {
+    const SYSTEM: Self = Self {
+        os_release: "/etc/os-release",
+        dpkg_admindir: "/var/lib/dpkg",
+    };
+}
+
+/// Ceiling on each unprivileged dpkg call the preflight makes.
+const DPKG_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Checks made before `NeedrestartList` runs needrestart as root. Each failure
+/// is an `ExecutorError` and nothing runs as root. An error rather than a
+/// non-zero output because the dispatcher's job summary prints an error's text
+/// but drops a failed command's stderr.
+///
+/// 1. The binary sudo would run must exist. Otherwise sudo's own "command not
+///    found" is all the operator sees, and a host without needrestart must get
+///    an error, never an empty "nothing needs a restart" list (#681).
+/// 2. The host must be an Ubuntu release with a known minimum patched
+///    needrestart, and the installed package must be at least that version
+///    (see [`needrestart::MINIMUM_PATCHED_VERSIONS`]). The version is read
+///    without root by `dpkg-query`, must pass `dpkg --validate-version` (which
+///    fails on a version `--compare-versions` would only warn about and still
+///    compare), and is compared by `dpkg --compare-versions`, all with fixed
+///    argv; nothing comes from the caller.
+///
+/// This does not stop someone already running as the daemon user from using
+/// the sudoers grant directly.
+async fn needrestart_preflight(
+    spec: &ActionSpec,
+    host: &NeedrestartHost<'_>,
+) -> Option<ExecutorError> {
+    if spec.action_name != "NeedrestartList" {
+        return None;
+    }
+    let ActionMechanism::Command { program, args } = &spec.mechanism else {
+        return None;
+    };
+    if *program != "sudo" {
+        return None;
+    }
+    let binary = std::path::Path::new(args.first()?);
+    if !binary.is_file() {
+        return Some(ExecutorError::Precondition(
+            needrestart::not_installed_message(binary),
+        ));
+    }
+
+    let release = tokio::fs::read_to_string(host.os_release)
+        .await
+        .ok()
+        .and_then(|text| needrestart::ubuntu_release(&text));
+    let Some(minimum) = release
+        .as_deref()
+        .and_then(needrestart::minimum_patched_version)
+    else {
+        return Some(ExecutorError::Precondition(
+            needrestart::unknown_release_message(release.as_deref()),
+        ));
+    };
+    let release = release.unwrap_or_default();
+    let refuse = |detail: String| {
+        Some(ExecutorError::Precondition(
+            needrestart::unreadable_version_message(minimum, &detail),
+        ))
+    };
+
+    let admindir = format!("--admindir={}", host.dpkg_admindir);
+    let format = format!("--showformat={}", needrestart::DPKG_QUERY_FORMAT);
+    let query = match run_dpkg(
+        "dpkg-query",
+        &[admindir.as_str(), "--show", format.as_str(), "needrestart"],
+    )
+    .await
+    {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            return refuse(format!(
+                "dpkg-query failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+        Err(err) => return refuse(format!("dpkg-query did not run: {err}")),
+    };
+    let installed = match needrestart::installed_version(&String::from_utf8_lossy(&query.stdout)) {
+        Ok(version) => version,
+        Err(detail) => return refuse(detail),
+    };
+
+    match run_dpkg("dpkg", &["--validate-version", installed.as_str()]).await {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            return refuse(format!(
+                "dpkg --validate-version rejected {installed:?}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+        Err(err) => return refuse(format!("dpkg did not run: {err}")),
+    }
+
+    // Exit 0: installed >= minimum; 1: older; anything else: dpkg could not
+    // compare them.
+    match run_dpkg(
+        "dpkg",
+        &["--compare-versions", installed.as_str(), "ge", minimum],
+    )
+    .await
+    .map(|output| output.status.code())
+    {
+        Ok(Some(0)) => None,
+        Ok(Some(1)) => Some(ExecutorError::Precondition(needrestart::unpatched_message(
+            &release, &installed, minimum,
+        ))),
+        Ok(code) => refuse(format!(
+            "dpkg --compare-versions could not compare {installed} with {minimum} (exit {code:?})"
+        )),
+        Err(err) => refuse(format!("dpkg did not run: {err}")),
+    }
+}
+
+async fn run_dpkg(program: &str, args: &[&str]) -> io::Result<std::process::Output> {
+    let output = tokio::process::Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(DPKG_TIMEOUT, output)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out")))?
+}
+
+/// Read a child's pipe to the end, keeping at most `limit` bytes and reporting
+/// whether there was more; the rest is still drained so the child never blocks
+/// on a full pipe.
+async fn read_pipe<R>(pipe: R, limit: usize) -> io::Result<(Vec<u8>, bool)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut over = false;
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok((buf, over));
+        }
+        let room = limit.saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..read.min(room)]);
+        over |= read > room;
+    }
+}
+
+/// Replace raw `needrestart -b` lines with the parsed report. Output that is
+/// not batch output fails the action instead of reading as an empty list.
+fn finish_needrestart_output(output: &mut ExecutionOutput) {
+    if !output.is_success() {
+        return;
+    }
+    match needrestart::parse_needrestart_batch(&output.stdout) {
+        Ok(report) => output.stdout = report.render(),
+        Err(reason) => {
+            if !output.stderr.is_empty() && !output.stderr.ends_with('\n') {
+                output.stderr.push('\n');
+            }
+            output.stderr.push_str(&reason);
+            output.exit_code = 1;
+        }
+    }
+}
+
 async fn execute_buffered_spec(
     spec: &ActionSpec,
     timeout: Option<Duration>,
 ) -> Result<ExecutionOutput, ExecutorError> {
+    if spec.action_name == "NeedrestartList" {
+        return execute_needrestart_list(spec, timeout, &NeedrestartHost::SYSTEM).await;
+    }
     match &spec.mechanism {
         ActionMechanism::Command { program, args } => {
             // Spawned rather than `.output()`ed so the child can be killed on
@@ -2203,6 +2407,89 @@ async fn execute_buffered_spec(
             })
         }
     }
+}
+
+/// `NeedrestartList`'s own buffered path, kept apart from
+/// [`execute_buffered_spec`] so no other action changes. On top of that path it
+/// runs [`needrestart_preflight`] before anything starts, caps each pipe at
+/// [`needrestart::OUTPUT_LIMIT`], applies the deadline to reading the pipes as
+/// well as to the wait, and parses the batch output.
+async fn execute_needrestart_list(
+    spec: &ActionSpec,
+    timeout: Option<Duration>,
+    host: &NeedrestartHost<'_>,
+) -> Result<ExecutionOutput, ExecutorError> {
+    if let Some(err) = needrestart_preflight(spec, host).await {
+        return Err(err);
+    }
+    let ActionMechanism::Command { program, args } = &spec.mechanism else {
+        return Err(ExecutorError::Io(io::Error::other(
+            "NeedrestartList must be a command",
+        )));
+    };
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_h = child.stdout.take().expect("stdout was piped");
+    let stderr_h = child.stderr.take().expect("stderr was piped");
+    let limit = needrestart::OUTPUT_LIMIT;
+    let stdout_task = tokio::spawn(read_pipe(stdout_h, limit));
+    let stderr_task = tokio::spawn(read_pipe(stderr_h, limit));
+    let readers = [stdout_task.abort_handle(), stderr_task.abort_handle()];
+
+    // The pipes are read before the child is waited for, as on the streaming
+    // path, and under the same deadline: a descendant left in the group can
+    // hold a pipe open after the child exits. The child is not reaped yet, so
+    // `kill_and_reap` still has its pid, which is the group id.
+    let timeout = timeout.unwrap_or_else(action_timeout);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let collected = tokio::time::timeout_at(deadline, async {
+        let pipes = (stdout_task.await, stderr_task.await);
+        (pipes, child.wait().await)
+    })
+    .await;
+    let ((stdout, stderr), status) = match collected {
+        Ok((pipes, Ok(status))) => (pipes, status),
+        Ok((_, Err(err))) => {
+            return Err(kill_and_reap(
+                &mut child,
+                program,
+                args,
+                StopCause::Unreadable(err),
+                timeout,
+            )
+            .await)
+        }
+        Err(_) => {
+            readers.iter().for_each(tokio::task::AbortHandle::abort);
+            return Err(
+                kill_and_reap(&mut child, program, args, StopCause::Timeout, timeout).await,
+            );
+        }
+    };
+    let join = |e| ExecutorError::Io(io::Error::other(format!("reader task panicked: {e}")));
+    let (stdout, stdout_over) = stdout.map_err(join)??;
+    let (stderr, stderr_over) = stderr.map_err(join)??;
+    for (over, stream) in [(stdout_over, "stdout"), (stderr_over, "stderr")] {
+        if over {
+            return Err(ExecutorError::OutputTooLarge {
+                action: spec.action_name,
+                stream,
+                limit,
+            });
+        }
+    }
+    let mut output = ExecutionOutput {
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        exit_code: status.code().unwrap_or(-1),
+    };
+    finish_needrestart_output(&mut output);
+    Ok(output)
 }
 
 fn require_str<'a>(params: &'a Value, key: &'static str) -> Result<&'a str, ExecutorError> {
@@ -3762,6 +4049,360 @@ mod tests {
             "{lines:?}"
         );
         assert!(out.stdout.contains("Ubuntu Pro package origins: failed"));
+    }
+
+    fn needrestart_spec(program: &'static str, args: &[&str]) -> ActionSpec {
+        ActionSpec {
+            action_name: "NeedrestartList",
+            mechanism: ActionMechanism::Command {
+                program,
+                args: args.iter().map(|arg| arg.to_string()).collect(),
+            },
+            risk_level: RiskLevel::Low,
+            reboot_required: false,
+            rollback_available: false,
+        }
+    }
+
+    /// #681: a host without needrestart must get an error, not `[]`. sudo is
+    /// never spawned: the path it would run does not exist.
+    #[tokio::test]
+    async fn needrestart_missing_binary_is_an_error_not_an_empty_list() {
+        let missing = "/nonexistent/sysknife-test/needrestart";
+        let spec = needrestart_spec("sudo", &[missing, "-b", "-r", "l"]);
+        let err = execute_spec(&spec).await.unwrap_err();
+        assert!(matches!(err, ExecutorError::Precondition(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(
+            message.starts_with("needrestart is not installed") && message.contains(missing),
+            "{message}"
+        );
+    }
+
+    /// A host with a needrestart binary, an `/etc/os-release` and a dpkg
+    /// status database, all in a tempdir.
+    struct NeedrestartFixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl NeedrestartFixture {
+        /// `version: None` leaves needrestart out of the dpkg database.
+        fn new(os_release: &str, version: Option<&str>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("needrestart"), "").unwrap();
+            std::fs::write(dir.path().join("os-release"), os_release).unwrap();
+            std::fs::create_dir(dir.path().join("dpkg")).unwrap();
+            let status = version.map_or_else(String::new, |version| {
+                format!(
+                    "Package: needrestart\nStatus: install ok installed\nPriority: optional\n\
+                     Section: admin\nMaintainer: test\nArchitecture: all\nVersion: {version}\n\
+                     Description: test\n"
+                )
+            });
+            std::fs::write(dir.path().join("dpkg/status"), status).unwrap();
+            Self { dir }
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.dir.path().join(name).to_str().unwrap().to_string()
+        }
+
+        async fn preflight(&self) -> Option<ExecutorError> {
+            let binary = self.path("needrestart");
+            let spec = needrestart_spec("sudo", &[binary.as_str(), "-b", "-r", "l"]);
+            let os_release = self.path("os-release");
+            let dpkg_admindir = self.path("dpkg");
+            let host = NeedrestartHost {
+                os_release: &os_release,
+                dpkg_admindir: &dpkg_admindir,
+            };
+            needrestart_preflight(&spec, &host).await
+        }
+
+        /// The whole buffered execution path, as the daemon runs it, but with
+        /// the fixture's host files. The "needrestart" binary is an empty file
+        /// that is not executable, so if sudo were ever started it could run
+        /// nothing.
+        async fn execute(&self) -> Result<ExecutionOutput, ExecutorError> {
+            let binary = self.path("needrestart");
+            let spec = needrestart_spec("sudo", &[binary.as_str(), "-b", "-r", "l"]);
+            let os_release = self.path("os-release");
+            let dpkg_admindir = self.path("dpkg");
+            let host = NeedrestartHost {
+                os_release: &os_release,
+                dpkg_admindir: &dpkg_admindir,
+            };
+            execute_needrestart_list(&spec, Some(Duration::from_secs(10)), &host).await
+        }
+    }
+
+    const NOBLE_OS_RELEASE: &str = "NAME=\"Ubuntu\"\nID=ubuntu\nVERSION_ID=\"24.04\"\n";
+    const JAMMY_OS_RELEASE: &str = "NAME=\"Ubuntu\"\nID=ubuntu\nVERSION_ID=\"22.04\"\n";
+
+    /// The version tests compare with the real `dpkg`, as the daemon does.
+    fn dpkg_available() -> bool {
+        let found = ["/usr/bin/dpkg", "/usr/bin/dpkg-query"]
+            .iter()
+            .all(|path| std::path::Path::new(path).is_file());
+        if !found {
+            eprintln!("skipping: dpkg is not installed on this host");
+        }
+        found
+    }
+
+    async fn refusal(os_release: &str, version: Option<&str>) -> String {
+        match NeedrestartFixture::new(os_release, version)
+            .preflight()
+            .await
+        {
+            Some(ExecutorError::Precondition(message)) => message,
+            other => panic!("expected a refusal for {version:?}, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn needrestart_below_the_patched_version_is_refused() {
+        if !dpkg_available() {
+            return;
+        }
+        let message = refusal(NOBLE_OS_RELEASE, Some("3.6-7ubuntu4.5")).await;
+        assert!(
+            message.contains("needrestart 3.6-7ubuntu4.5 is older than 3.6-7ubuntu4.6"),
+            "{message}"
+        );
+        // Older than USN-7117-1, on 22.04.
+        let message = refusal(JAMMY_OS_RELEASE, Some("3.5-5ubuntu2.1")).await;
+        assert!(
+            message.contains("3.5-5ubuntu2.1 is older than 3.5-5ubuntu2.6"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn needrestart_at_or_above_the_patched_version_runs() {
+        if !dpkg_available() {
+            return;
+        }
+        for (os_release, version) in [
+            (NOBLE_OS_RELEASE, "3.6-7ubuntu4.6"),
+            // dpkg ordering, not string ordering: 4.10 is newer than 4.6.
+            (NOBLE_OS_RELEASE, "3.6-7ubuntu4.10"),
+            (JAMMY_OS_RELEASE, "3.5-5ubuntu2.6"),
+            (JAMMY_OS_RELEASE, "3.5-5ubuntu2.7"),
+        ] {
+            let fixture = NeedrestartFixture::new(os_release, Some(version));
+            assert!(
+                fixture.preflight().await.is_none(),
+                "{version} on {os_release:?} was refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_needrestart_version_is_refused() {
+        if !dpkg_available() {
+            return;
+        }
+        let message = refusal(NOBLE_OS_RELEASE, None).await;
+        assert!(
+            message.starts_with("cannot read the installed needrestart version")
+                && message.contains("at least 3.6-7ubuntu4.6"),
+            "{message}"
+        );
+        let message = refusal(NOBLE_OS_RELEASE, Some("not a version")).await;
+        assert!(message.starts_with("cannot read"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_release_without_a_known_needrestart_minimum_is_refused() {
+        for (os_release, expected) in [
+            (
+                "NAME=\"Ubuntu\"\nID=ubuntu\nVERSION_ID=\"26.04\"\n",
+                "Ubuntu 26.04 has no known minimum",
+            ),
+            (
+                "ID=debian\nVERSION_ID=\"12\"\n",
+                "not a recognised Ubuntu release",
+            ),
+        ] {
+            let message = refusal(os_release, Some("3.6-7ubuntu4.6")).await;
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_version_dpkg_only_warns_about_is_refused() {
+        if !dpkg_available() {
+            return;
+        }
+        // `dpkg --compare-versions 9:abc ge 3.6-7ubuntu4.6` warns and exits 0;
+        // `dpkg --validate-version 9:abc` exits 1.
+        let message = refusal(NOBLE_OS_RELEASE, Some("9:abc")).await;
+        assert!(
+            message.contains("dpkg --validate-version rejected"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_odd_version_id_spelling_is_refused() {
+        for odd in ["24.4", "24.04.1"] {
+            let os_release = format!("ID=ubuntu\nVERSION_ID=\"{odd}\"\n");
+            let message = refusal(&os_release, Some("3.6-7ubuntu4.6")).await;
+            assert!(
+                message.contains(&format!("Ubuntu {odd} has no known minimum")),
+                "{message}"
+            );
+        }
+    }
+
+    /// Deleting the preflight call from `execute_needrestart_list` turns this
+    /// red: sudo is started, fails to run the empty fixture file, and the
+    /// result is an output instead of the refusal.
+    #[tokio::test]
+    async fn a_refused_version_never_starts_the_privileged_command() {
+        if !dpkg_available() {
+            return;
+        }
+        let fixture = NeedrestartFixture::new(NOBLE_OS_RELEASE, Some("3.6-7ubuntu4.5"));
+        match fixture.execute().await {
+            Err(ExecutorError::Precondition(message)) => {
+                assert!(message.contains("is older than"), "{message}")
+            }
+            other => panic!("expected the refusal before sudo, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn needrestart_descendant_holding_the_pipe_cannot_outlast_the_deadline() {
+        let spec = needrestart_spec("sh", &["-c", "sleep 30 & exit 0"]);
+        let started = std::time::Instant::now();
+        let err = execute_buffered_spec(&spec, Some(Duration::from_secs(1)))
+            .await
+            .expect_err("the held pipe must end in a timeout");
+        assert!(
+            matches!(&err, ExecutorError::Io(e) if e.kind() == io::ErrorKind::TimedOut),
+            "{err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn needrestart_preflight_ignores_other_actions_and_programs() {
+        let fixture = NeedrestartFixture::new(NOBLE_OS_RELEASE, Some("3.6-7ubuntu4.5"));
+        let os_release = fixture.path("os-release");
+        let dpkg_admindir = fixture.path("dpkg");
+        let host = NeedrestartHost {
+            os_release: &os_release,
+            dpkg_admindir: &dpkg_admindir,
+        };
+        let printf = needrestart_spec("printf", &["%s", "x"]);
+        assert!(needrestart_preflight(&printf, &host).await.is_none());
+        let mut other = needrestart_spec("sudo", &["/nonexistent", "-b"]);
+        other.action_name = "CheckPendingReboot";
+        assert!(needrestart_preflight(&other, &host).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn needrestart_output_over_the_limit_is_refused() {
+        let limit = needrestart::OUTPUT_LIMIT;
+        for (script, stream) in [
+            ("head -c 300000 /dev/zero", "stdout"),
+            ("head -c 300000 /dev/zero >&2", "stderr"),
+        ] {
+            let spec = needrestart_spec("sh", &["-c", script]);
+            let err = execute_spec(&spec).await.unwrap_err();
+            assert!(
+                matches!(err, ExecutorError::OutputTooLarge { stream: s, limit: l, .. } if s == stream && l == limit),
+                "{err:?}"
+            );
+            assert!(err
+                .to_string()
+                .contains("NeedrestartList printed more than"));
+        }
+        // Exactly at the limit is fine (and is not batch output, so it fails
+        // the parse instead).
+        let spec = needrestart_spec("sh", &["-c", "head -c 262144 /dev/zero"]);
+        assert_eq!(execute_spec(&spec).await.unwrap().exit_code, 1);
+    }
+
+    #[tokio::test]
+    async fn needrestart_non_zero_exit_keeps_the_failure() {
+        let spec = needrestart_spec(
+            "sh",
+            &[
+                "-c",
+                "printf 'NEEDRESTART-VER: 3.6\\n'; echo boom >&2; exit 3",
+            ],
+        );
+        let out = execute_spec(&spec).await.unwrap();
+        assert_eq!(out.exit_code, 3, "{out:?}");
+        assert_eq!(out.stdout, "NEEDRESTART-VER: 3.6\n");
+        assert_eq!(out.stderr, "boom\n");
+    }
+
+    #[tokio::test]
+    async fn needrestart_invalid_utf8_is_shown_with_a_replacement_character() {
+        // printf turns \377 into the byte 0xff, which is not valid UTF-8.
+        let spec = needrestart_spec(
+            "printf",
+            &["NEEDRESTART-VER: 3.6\\nNEEDRESTART-SVC: a\\377b.service\\n"],
+        );
+        let out = execute_spec(&spec).await.unwrap();
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        assert!(
+            out.stdout.contains("  a\u{FFFD}b.service"),
+            "{}",
+            out.stdout
+        );
+    }
+
+    /// `execute_spec` must run the `NeedrestartList` parse hook, on both the
+    /// buffered and the progress path, so the operator never reads raw
+    /// `NEEDRESTART-*` lines.
+    #[tokio::test]
+    async fn execute_spec_parses_needrestart_batch_output() {
+        let raw = "NEEDRESTART-VER: 3.6\nNEEDRESTART-KSTA: 1\nNEEDRESTART-SVC: dbus.service\n";
+        let spec = needrestart_spec("printf", &["%s", raw]);
+        let out = execute_spec(&spec).await.unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(!out.stdout.contains("NEEDRESTART-"), "raw: {}", out.stdout);
+        assert!(out
+            .stdout
+            .contains("Services that need a restart (1):\n  dbus.service"));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = execute_spec_with_options(&spec, None, Some(tx))
+            .await
+            .unwrap();
+        let mut lines = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            lines.push(line);
+        }
+        assert!(
+            lines.iter().any(|line| line == "  dbus.service"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("NEEDRESTART-")),
+            "{lines:?}"
+        );
+        assert!(out.stdout.contains("dbus.service"));
+    }
+
+    /// A zero exit with no batch output (no `NEEDRESTART-VER`) is a failure,
+    /// not "nothing needs a restart".
+    #[tokio::test]
+    async fn needrestart_output_without_batch_lines_fails_the_action() {
+        let spec = needrestart_spec("printf", &["%s", "unexpected\n"]);
+        let out = execute_spec(&spec).await.unwrap();
+        assert_eq!(out.exit_code, 1, "{out:?}");
+        assert!(out.stderr.contains("no NEEDRESTART-VER line"), "{out:?}");
+        assert!(!out.stdout.contains("Nothing needs a restart"), "{out:?}");
     }
 
     /// Regression guard for the live subprocess stdout relay. This coverage
