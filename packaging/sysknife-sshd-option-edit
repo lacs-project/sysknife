@@ -12,9 +12,11 @@
 # an arbitrary sshd_config editor: both the option name and its value are
 # checked against a fixed allowlist (defense-in-depth — the daemon validates
 # them too). The option is written to a per-option drop-in under
-# /etc/ssh/sshd_config.d/, the full config is validated with `sshd -t`, and the
-# ssh service is reloaded. On validation failure the change is rolled back and
-# the helper exits non-zero so the daemon surfaces the error.
+# /etc/ssh/sshd_config.d/, the full config is validated with `sshd -t`, the
+# *effective* value is read back with `sshd -T`, and the ssh service is
+# reloaded. On validation failure, or when an earlier drop-in still wins, the
+# change is rolled back and the helper exits non-zero so the daemon surfaces
+# the error.
 
 import argparse
 import os
@@ -31,9 +33,68 @@ ALLOWED = {
     "PermitEmptyPasswords": {"yes", "no"},
 }
 
-DROPIN_DIR = "/etc/ssh/sshd_config.d"
-SSHD = "/usr/sbin/sshd"
-SYSTEMCTL = "/usr/bin/systemctl"
+# Overridable so the helper can be tested against a scratch tree without root.
+DROPIN_DIR = os.environ.get("DROPIN_DIR", "/etc/ssh/sshd_config.d")
+SSHD = os.environ.get("SSHD", "/usr/sbin/sshd")
+SYSTEMCTL = os.environ.get("SYSTEMCTL", "/usr/bin/systemctl")
+
+
+def rollback(path: str, backup: "str | None") -> None:
+    """Restore the previous drop-in, or remove ours if it is new."""
+    if backup and os.path.exists(backup):
+        os.replace(backup, path)
+    else:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def effective_value(option: str) -> "str | None":
+    """Return the value sshd will actually use, or None if it cannot be read.
+
+    `sshd -T` prints the merged configuration with lowercased keywords, after
+    the first-obtained-value rule has been applied, so it is the only honest
+    answer to "did my drop-in take effect".
+    """
+    try:
+        proc = subprocess.run(
+            [SSHD, "-T"], check=False, capture_output=True, text=True
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    key = option.lower()
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == key:
+            return parts[1].strip()
+    return None
+
+
+def winning_file(option: str) -> "str | None":
+    """Name the drop-in that sets `option` first, in the order sshd reads them."""
+    key = option.lower()
+    try:
+        names = sorted(n for n in os.listdir(DROPIN_DIR) if n.endswith(".conf"))
+    except OSError:
+        return None
+    for name in names:
+        path = os.path.join(DROPIN_DIR, name)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == key:
+                return path
+    return None
 
 
 def main() -> None:
@@ -80,16 +141,25 @@ def main() -> None:
 
     # Validate the *entire* effective sshd configuration before reloading.
     if subprocess.run([SSHD, "-t"], check=False).returncode != 0:
-        # Roll back: restore the previous drop-in, or remove ours if new.
-        if backup and os.path.exists(backup):
-            os.replace(backup, path)
-        else:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        rollback(path, backup)
         print(
             "sysknife-sshd-option-edit: `sshd -t` rejected the config; reverted",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    # Syntax is not the same as effect: sshd keeps the first value it reads, so
+    # an earlier drop-in (Ubuntu cloud images ship 50-cloud-init.conf) can still
+    # win over this one. Reporting success there is the bug this check closes.
+    effective = effective_value(args.option)
+    if effective is None or effective.lower() != args.value.lower():
+        winner = winning_file(args.option)
+        rollback(path, backup)
+        seen = "unreadable" if effective is None else repr(effective)
+        where = f"; {winner} sets it first" if winner else ""
+        print(
+            f"sysknife-sshd-option-edit: effective {args.option} is {seen} after "
+            f"writing {path}{where}; reverted",
             file=sys.stderr,
         )
         sys.exit(1)

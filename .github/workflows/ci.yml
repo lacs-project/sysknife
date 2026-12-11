@@ -218,6 +218,9 @@ jobs:
       - name: Check helper screens refuse a trailing newline
         run: bash tests/release/helper-anchoring.test.sh
 
+      - name: Check the sshd option helper reads the effective value
+        run: bash tests/release/sshd-option-edit.test.sh
+
       - name: Check the docs share cards name an image the build produces
         run: bash tests/release/docs-share-cards.test.sh
 
