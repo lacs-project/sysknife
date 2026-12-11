@@ -29,8 +29,12 @@ is_shell_shebang() {
     ((${#words[@]} > 0)) || return 1
     interp=${words[0]##*/}
     if [[ "$interp" == env ]]; then
-        ((${#words[@]} > 1)) || return 1
-        interp=${words[1]##*/}
+        local index=1
+        while [[ $index -lt ${#words[@]} && ${words[index]} == -* ]]; do
+            index=$((index + 1))
+        done
+        [[ $index -lt ${#words[@]} ]] || return 1
+        interp=${words[index]##*/}
     fi
     [[ "$interp" == sh || "$interp" == bash || "$interp" == dash ]]
 }

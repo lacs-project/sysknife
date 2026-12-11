@@ -31,7 +31,7 @@ while IFS= read -r -d '' file; do
     is_shell=false
     if [[ "$file" == *.sh ]]; then
         is_shell=true
-    elif [[ "$first" =~ ^#![[:space:]]*(.*/)?(env[[:space:]]+)?(sh|bash|dash)([[:space:]]|$) ]]; then
+    elif [[ "$first" =~ ^#![[:space:]]*(.*/)?(env([[:space:]]+-[^[:space:]]+)*[[:space:]]+)?(sh|bash|dash)([[:space:]]|$) ]]; then
         is_shell=true
     fi
     "$is_shell" || continue
@@ -50,6 +50,7 @@ mapfile -d '' fixture_scanned <"$tmp/fixture-scan"
 expected_fixture_files=(
     "$fixture_root/bash-options"
     "$fixture_root/dash"
+    "$fixture_root/env-S-bash"
     "$fixture_root/env-bash"
     "$fixture_root/env-sh"
     "$fixture_root/sh-options"
