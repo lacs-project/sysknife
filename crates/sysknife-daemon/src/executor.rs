@@ -200,10 +200,11 @@ pub async fn execute_spec_with_options(
     timeout: Option<Duration>,
     progress: Option<UnboundedSender<String>>,
 ) -> Result<ExecutionOutput, ExecutorError> {
+    if spec.action_name == "NeedrestartList" {
+        return execute_needrestart_list(spec, timeout, progress, &NeedrestartHost::SYSTEM).await;
+    }
     if let Some(progress) = progress {
-        if spec.action_name == "UnattendedUpgradesStatus"
-            || spec.action_name == "ProSecurityStatus"
-            || spec.action_name == "NeedrestartList"
+        if spec.action_name == "UnattendedUpgradesStatus" || spec.action_name == "ProSecurityStatus"
         {
             let output = execute_buffered_spec(spec, timeout).await?;
             for line in output.stdout.lines().filter(|line| !line.is_empty()) {
@@ -2084,14 +2085,17 @@ pub async fn execute_spec(spec: &ActionSpec) -> Result<ExecutionOutput, Executor
 }
 
 /// Where the `NeedrestartList` preflight reads host facts. The daemon uses
-/// [`NeedrestartHost::SYSTEM`]; tests point both paths at fixtures.
+/// [`NeedrestartHost::SYSTEM`]; tests point every path at fixtures.
 struct NeedrestartHost<'a> {
+    /// The only binary a spec may run: the one the sudoers grant names.
+    needrestart: &'a str,
     os_release: &'a str,
     dpkg_admindir: &'a str,
 }
 
 impl NeedrestartHost<'static> {
     const SYSTEM: Self = Self {
+        needrestart: needrestart::NEEDRESTART_PATH,
         os_release: "/etc/os-release",
         dpkg_admindir: "/var/lib/dpkg",
     };
@@ -2100,7 +2104,34 @@ impl NeedrestartHost<'static> {
 /// Ceiling on each unprivileged dpkg call the preflight makes.
 const DPKG_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Checks made before `NeedrestartList` runs needrestart as root. Each failure
+/// The needrestart binary a `NeedrestartList` spec runs through sudo. The
+/// preflight checks the installed needrestart package, which vouches only for
+/// `expected` (the packaged binary the sudoers grant names), so a spec must be
+/// `sudo <expected> ...`. Any other shape is refused, never run unchecked: a
+/// spec that drops sudo, runs a wrapper or another copy of needrestart fails
+/// the action instead of switching the version check off.
+fn needrestart_binary<'a>(
+    spec: &'a ActionSpec,
+    expected: &str,
+) -> Result<&'a std::path::Path, ExecutorError> {
+    let ActionMechanism::Command { program, args } = &spec.mechanism else {
+        return Err(ExecutorError::Precondition(
+            needrestart::unchecked_command_message(&format!("{:?}", spec.mechanism)),
+        ));
+    };
+    args.first()
+        .filter(|binary| *program == "sudo" && binary.as_str() == expected)
+        .map(std::path::Path::new)
+        .ok_or_else(|| {
+            let command = std::iter::once(*program)
+                .chain(args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            ExecutorError::Precondition(needrestart::unchecked_command_message(&command))
+        })
+}
+
+/// Checks made before `NeedrestartList` runs `binary` as root. Each failure
 /// is an `ExecutorError` and nothing runs as root. An error rather than a
 /// non-zero output because the dispatcher's job summary prints an error's text
 /// but drops a failed command's stderr.
@@ -2119,38 +2150,26 @@ const DPKG_TIMEOUT: Duration = Duration::from_secs(30);
 /// This does not stop someone already running as the daemon user from using
 /// the sudoers grant directly.
 async fn needrestart_preflight(
-    spec: &ActionSpec,
+    binary: &std::path::Path,
     host: &NeedrestartHost<'_>,
 ) -> Option<ExecutorError> {
-    if spec.action_name != "NeedrestartList" {
-        return None;
-    }
-    let ActionMechanism::Command { program, args } = &spec.mechanism else {
-        return None;
-    };
-    if *program != "sudo" {
-        return None;
-    }
-    let binary = std::path::Path::new(args.first()?);
     if !binary.is_file() {
         return Some(ExecutorError::Precondition(
             needrestart::not_installed_message(binary),
         ));
     }
 
-    let release = tokio::fs::read_to_string(host.os_release)
+    let found = tokio::fs::read_to_string(host.os_release)
         .await
         .ok()
         .and_then(|text| needrestart::ubuntu_release(&text));
-    let Some(minimum) = release
-        .as_deref()
-        .and_then(needrestart::minimum_patched_version)
-    else {
+    let Some((release, minimum)) = found.as_deref().and_then(|release| {
+        needrestart::minimum_patched_version(release).map(|minimum| (release, minimum))
+    }) else {
         return Some(ExecutorError::Precondition(
-            needrestart::unknown_release_message(release.as_deref()),
+            needrestart::unknown_release_message(found.as_deref()),
         ));
     };
-    let release = release.unwrap_or_default();
     let refuse = |detail: String| {
         Some(ExecutorError::Precondition(
             needrestart::unreadable_version_message(minimum, &detail),
@@ -2201,7 +2220,7 @@ async fn needrestart_preflight(
     {
         Ok(Some(0)) => None,
         Ok(Some(1)) => Some(ExecutorError::Precondition(needrestart::unpatched_message(
-            &release, &installed, minimum,
+            release, &installed, minimum,
         ))),
         Ok(code) => refuse(format!(
             "dpkg --compare-versions could not compare {installed} with {minimum} (exit {code:?})"
@@ -2267,7 +2286,7 @@ async fn execute_buffered_spec(
     timeout: Option<Duration>,
 ) -> Result<ExecutionOutput, ExecutorError> {
     if spec.action_name == "NeedrestartList" {
-        return execute_needrestart_list(spec, timeout, &NeedrestartHost::SYSTEM).await;
+        return execute_needrestart_list(spec, timeout, None, &NeedrestartHost::SYSTEM).await;
     }
     match &spec.mechanism {
         ActionMechanism::Command { program, args } => {
@@ -2410,18 +2429,33 @@ async fn execute_buffered_spec(
 }
 
 /// `NeedrestartList`'s own buffered path, kept apart from
-/// [`execute_buffered_spec`] so no other action changes. On top of that path it
-/// runs [`needrestart_preflight`] before anything starts, caps each pipe at
-/// [`needrestart::OUTPUT_LIMIT`], applies the deadline to reading the pipes as
-/// well as to the wait, and parses the batch output.
+/// [`execute_buffered_spec`] so no other action changes. It refuses a spec
+/// whose binary [`needrestart_binary`] cannot name, runs
+/// [`needrestart_preflight`] on that binary before anything starts, and only
+/// then hands the spec to [`run_needrestart_list`].
 async fn execute_needrestart_list(
     spec: &ActionSpec,
     timeout: Option<Duration>,
+    progress: Option<UnboundedSender<String>>,
     host: &NeedrestartHost<'_>,
 ) -> Result<ExecutionOutput, ExecutorError> {
-    if let Some(err) = needrestart_preflight(spec, host).await {
+    let binary = needrestart_binary(spec, host.needrestart)?;
+    if let Some(err) = needrestart_preflight(binary, host).await {
         return Err(err);
     }
+    run_needrestart_list(spec, timeout, progress).await
+}
+
+/// Run a checked `NeedrestartList` spec: cap each pipe at
+/// [`needrestart::OUTPUT_LIMIT`], apply the deadline to reading the pipes as
+/// well as to the wait, parse the batch output, and send the parsed report's
+/// lines to `progress`. Reached only through [`execute_needrestart_list`],
+/// except in tests.
+async fn run_needrestart_list(
+    spec: &ActionSpec,
+    timeout: Option<Duration>,
+    progress: Option<UnboundedSender<String>>,
+) -> Result<ExecutionOutput, ExecutorError> {
     let ActionMechanism::Command { program, args } = &spec.mechanism else {
         return Err(ExecutorError::Io(io::Error::other(
             "NeedrestartList must be a command",
@@ -2489,6 +2523,11 @@ async fn execute_needrestart_list(
         exit_code: status.code().unwrap_or(-1),
     };
     finish_needrestart_output(&mut output);
+    if let Some(progress) = progress {
+        for line in output.stdout.lines().filter(|line| !line.is_empty()) {
+            let _ = progress.send(line.to_string());
+        }
+    }
     Ok(output)
 }
 
@@ -4064,17 +4103,70 @@ mod tests {
         }
     }
 
+    /// The daemon's own spec, `needrestart::needrestart_list()`, with only the
+    /// binary path swapped for `binary`. Tests that go through the preflight
+    /// start from it, so a change to the production spec's shape reaches them.
+    fn production_spec_with_binary(binary: &str) -> ActionSpec {
+        let mut spec = needrestart::needrestart_list();
+        if let ActionMechanism::Command { args, .. } = &mut spec.mechanism {
+            if let Some(first) = args.first_mut() {
+                *first = binary.to_string();
+            }
+        }
+        spec
+    }
+
+    /// The preflight can check the spec the daemon actually builds. If that
+    /// spec drops sudo, runs a wrapper or another needrestart path, every
+    /// NeedrestartList is refused and this goes red first.
+    #[test]
+    fn the_production_spec_is_one_the_preflight_checks() {
+        let spec = needrestart::needrestart_list();
+        let binary = needrestart_binary(&spec, NeedrestartHost::SYSTEM.needrestart)
+            .expect("the production spec must be checkable");
+        assert_eq!(binary, std::path::Path::new(needrestart::NEEDRESTART_PATH));
+    }
+
+    /// Both public entry points send the daemon's spec through the
+    /// NeedrestartList path, buffered and with progress. The spec here runs
+    /// `printf` instead of sudo, which that path refuses before starting it.
+    /// If the builder's action name no longer matched the name the executor
+    /// routes on, the spec would take the generic path, printf would run and
+    /// exit 0, and this would go red.
+    #[tokio::test]
+    async fn both_execute_paths_send_the_built_spec_through_the_preflight() {
+        let mut spec = needrestart::needrestart_list();
+        if let ActionMechanism::Command { program, .. } = &mut spec.mechanism {
+            *program = "printf";
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for result in [
+            execute_spec(&spec).await,
+            execute_spec_with_options(&spec, None, Some(tx)).await,
+        ] {
+            match result {
+                Err(ExecutorError::Precondition(message)) => assert!(
+                    message.starts_with("NeedrestartList checks only"),
+                    "{message}"
+                ),
+                other => panic!("expected the refusal, got {other:?}"),
+            }
+        }
+        assert!(rx.try_recv().is_err(), "nothing may be streamed");
+    }
+
     /// #681: a host without needrestart must get an error, not `[]`. sudo is
     /// never spawned: the path it would run does not exist.
     #[tokio::test]
     async fn needrestart_missing_binary_is_an_error_not_an_empty_list() {
-        let missing = "/nonexistent/sysknife-test/needrestart";
-        let spec = needrestart_spec("sudo", &[missing, "-b", "-r", "l"]);
-        let err = execute_spec(&spec).await.unwrap_err();
+        let fixture = NeedrestartFixture::new(NOBLE_OS_RELEASE, Some("3.6-7ubuntu4.6"));
+        std::fs::remove_file(&fixture.needrestart).unwrap();
+        let err = fixture.execute().await.unwrap_err();
         assert!(matches!(err, ExecutorError::Precondition(_)), "{err:?}");
         let message = err.to_string();
         assert!(
-            message.starts_with("needrestart is not installed") && message.contains(missing),
+            message.starts_with("needrestart is not installed")
+                && message.contains(&fixture.needrestart),
             "{message}"
         );
     }
@@ -4083,6 +4175,9 @@ mod tests {
     /// status database, all in a tempdir.
     struct NeedrestartFixture {
         dir: tempfile::TempDir,
+        needrestart: String,
+        os_release: String,
+        dpkg_admindir: String,
     }
 
     impl NeedrestartFixture {
@@ -4100,39 +4195,44 @@ mod tests {
                 )
             });
             std::fs::write(dir.path().join("dpkg/status"), status).unwrap();
-            Self { dir }
+            let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+            Self {
+                needrestart: path("needrestart"),
+                os_release: path("os-release"),
+                dpkg_admindir: path("dpkg"),
+                dir,
+            }
         }
 
         fn path(&self, name: &str) -> String {
             self.dir.path().join(name).to_str().unwrap().to_string()
         }
 
-        async fn preflight(&self) -> Option<ExecutorError> {
-            let binary = self.path("needrestart");
-            let spec = needrestart_spec("sudo", &[binary.as_str(), "-b", "-r", "l"]);
-            let os_release = self.path("os-release");
-            let dpkg_admindir = self.path("dpkg");
-            let host = NeedrestartHost {
-                os_release: &os_release,
-                dpkg_admindir: &dpkg_admindir,
-            };
-            needrestart_preflight(&spec, &host).await
+        /// The fixture as the host: its binary is the only one a spec may run.
+        fn host(&self) -> NeedrestartHost<'_> {
+            NeedrestartHost {
+                needrestart: &self.needrestart,
+                os_release: &self.os_release,
+                dpkg_admindir: &self.dpkg_admindir,
+            }
         }
 
-        /// The whole buffered execution path, as the daemon runs it, but with
-        /// the fixture's host files. The "needrestart" binary is an empty file
-        /// that is not executable, so if sudo were ever started it could run
-        /// nothing.
+        async fn preflight(&self) -> Option<ExecutorError> {
+            needrestart_preflight(std::path::Path::new(&self.needrestart), &self.host()).await
+        }
+
+        /// The whole `NeedrestartList` path, as the daemon runs it, but with
+        /// the fixture as the host and `spec`.
+        async fn execute_spec(&self, spec: &ActionSpec) -> Result<ExecutionOutput, ExecutorError> {
+            execute_needrestart_list(spec, Some(Duration::from_secs(10)), None, &self.host()).await
+        }
+
+        /// The daemon's spec pointed at the fixture binary. That "needrestart"
+        /// is an empty file that is not executable, so if sudo were ever
+        /// started it could run nothing.
         async fn execute(&self) -> Result<ExecutionOutput, ExecutorError> {
-            let binary = self.path("needrestart");
-            let spec = needrestart_spec("sudo", &[binary.as_str(), "-b", "-r", "l"]);
-            let os_release = self.path("os-release");
-            let dpkg_admindir = self.path("dpkg");
-            let host = NeedrestartHost {
-                os_release: &os_release,
-                dpkg_admindir: &dpkg_admindir,
-            };
-            execute_needrestart_list(&spec, Some(Duration::from_secs(10)), &host).await
+            self.execute_spec(&production_spec_with_binary(&self.needrestart))
+                .await
         }
     }
 
@@ -4277,7 +4377,7 @@ mod tests {
     async fn needrestart_descendant_holding_the_pipe_cannot_outlast_the_deadline() {
         let spec = needrestart_spec("sh", &["-c", "sleep 30 & exit 0"]);
         let started = std::time::Instant::now();
-        let err = execute_buffered_spec(&spec, Some(Duration::from_secs(1)))
+        let err = run_needrestart_list(&spec, Some(Duration::from_secs(1)), None)
             .await
             .expect_err("the held pipe must end in a timeout");
         assert!(
@@ -4291,20 +4391,72 @@ mod tests {
         );
     }
 
+    /// A spec the preflight cannot check is refused before anything starts,
+    /// even on a host where the check would pass. The fixture's version is
+    /// patched and its os-release known, so only the shape refuses these.
     #[tokio::test]
-    async fn needrestart_preflight_ignores_other_actions_and_programs() {
-        let fixture = NeedrestartFixture::new(NOBLE_OS_RELEASE, Some("3.6-7ubuntu4.5"));
-        let os_release = fixture.path("os-release");
-        let dpkg_admindir = fixture.path("dpkg");
-        let host = NeedrestartHost {
-            os_release: &os_release,
-            dpkg_admindir: &dpkg_admindir,
+    async fn a_spec_the_preflight_cannot_check_is_refused() {
+        let fixture = NeedrestartFixture::new(NOBLE_OS_RELEASE, Some("3.6-7ubuntu4.6"));
+        let binary = fixture.path("needrestart");
+        let marker = fixture.path("started");
+        let touch = format!("touch {marker}");
+        let mut file_scan = needrestart::needrestart_list();
+        file_scan.mechanism = ActionMechanism::FileScan {
+            path: fixture.path("dpkg"),
         };
-        let printf = needrestart_spec("printf", &["%s", "x"]);
-        assert!(needrestart_preflight(&printf, &host).await.is_none());
-        let mut other = needrestart_spec("sudo", &["/nonexistent", "-b"]);
-        other.action_name = "CheckPendingReboot";
-        assert!(needrestart_preflight(&other, &host).await.is_none());
+        for spec in [
+            // sudo dropped
+            needrestart_spec(
+                "sh",
+                &["-c", touch.as_str(), binary.as_str(), "-b", "-r", "l"],
+            ),
+            needrestart_spec("printf", &["%s", "NEEDRESTART-VER: 3.6\n"]),
+            // sudo kept, but running something other than needrestart
+            needrestart_spec("sudo", &["/usr/libexec/sysknife-needrestart", "-b"]),
+            needrestart_spec("sudo", &["needrestart", "-b", "-r", "l"]),
+            needrestart_spec("sudo", &[]),
+            file_scan,
+        ] {
+            match fixture.execute_spec(&spec).await {
+                Err(ExecutorError::Precondition(message)) => assert!(
+                    message.starts_with("NeedrestartList checks only"),
+                    "{message}"
+                ),
+                other => panic!("expected a refusal for {:?}, got {other:?}", spec.mechanism),
+            }
+        }
+        assert!(
+            !std::path::Path::new(&marker).exists(),
+            "a refused spec was started"
+        );
+    }
+
+    /// dpkg vouches only for the packaged binary, so a needrestart anywhere
+    /// else is refused, even one that exists on a host with a patched
+    /// package and a known release: only the path differs from the fixture's.
+    #[tokio::test]
+    async fn another_needrestart_path_is_refused_before_the_preflight() {
+        let fixture = NeedrestartFixture::new(NOBLE_OS_RELEASE, Some("3.6-7ubuntu4.6"));
+        std::fs::create_dir(fixture.path("opt")).unwrap();
+        let elsewhere = fixture.path("opt/needrestart");
+        std::fs::write(&elsewhere, "").unwrap();
+        let relative = format!("{}/../needrestart", fixture.path("opt"));
+        for binary in [
+            elsewhere.as_str(),
+            relative.as_str(),
+            needrestart::NEEDRESTART_PATH,
+        ] {
+            match fixture
+                .execute_spec(&production_spec_with_binary(binary))
+                .await
+            {
+                Err(ExecutorError::Precondition(message)) => assert!(
+                    message.starts_with("NeedrestartList checks only") && message.contains(binary),
+                    "{message}"
+                ),
+                other => panic!("expected a refusal for {binary}, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -4315,7 +4467,7 @@ mod tests {
             ("head -c 300000 /dev/zero >&2", "stderr"),
         ] {
             let spec = needrestart_spec("sh", &["-c", script]);
-            let err = execute_spec(&spec).await.unwrap_err();
+            let err = run_needrestart_list(&spec, None, None).await.unwrap_err();
             assert!(
                 matches!(err, ExecutorError::OutputTooLarge { stream: s, limit: l, .. } if s == stream && l == limit),
                 "{err:?}"
@@ -4327,7 +4479,13 @@ mod tests {
         // Exactly at the limit is fine (and is not batch output, so it fails
         // the parse instead).
         let spec = needrestart_spec("sh", &["-c", "head -c 262144 /dev/zero"]);
-        assert_eq!(execute_spec(&spec).await.unwrap().exit_code, 1);
+        assert_eq!(
+            run_needrestart_list(&spec, None, None)
+                .await
+                .unwrap()
+                .exit_code,
+            1
+        );
     }
 
     #[tokio::test]
@@ -4339,7 +4497,7 @@ mod tests {
                 "printf 'NEEDRESTART-VER: 3.6\\n'; echo boom >&2; exit 3",
             ],
         );
-        let out = execute_spec(&spec).await.unwrap();
+        let out = run_needrestart_list(&spec, None, None).await.unwrap();
         assert_eq!(out.exit_code, 3, "{out:?}");
         assert_eq!(out.stdout, "NEEDRESTART-VER: 3.6\n");
         assert_eq!(out.stderr, "boom\n");
@@ -4352,7 +4510,7 @@ mod tests {
             "printf",
             &["NEEDRESTART-VER: 3.6\\nNEEDRESTART-SVC: a\\377b.service\\n"],
         );
-        let out = execute_spec(&spec).await.unwrap();
+        let out = run_needrestart_list(&spec, None, None).await.unwrap();
         assert_eq!(out.exit_code, 0, "{out:?}");
         assert!(
             out.stdout.contains("  a\u{FFFD}b.service"),
@@ -4361,14 +4519,15 @@ mod tests {
         );
     }
 
-    /// `execute_spec` must run the `NeedrestartList` parse hook, on both the
-    /// buffered and the progress path, so the operator never reads raw
-    /// `NEEDRESTART-*` lines.
+    /// The run step parses the batch output, with and without a progress
+    /// channel, so the operator never reads raw `NEEDRESTART-*` lines. Both
+    /// execute paths reach it only through the preflight (see
+    /// `both_execute_paths_send_the_built_spec_through_the_preflight`).
     #[tokio::test]
-    async fn execute_spec_parses_needrestart_batch_output() {
+    async fn needrestart_batch_output_is_parsed() {
         let raw = "NEEDRESTART-VER: 3.6\nNEEDRESTART-KSTA: 1\nNEEDRESTART-SVC: dbus.service\n";
         let spec = needrestart_spec("printf", &["%s", raw]);
-        let out = execute_spec(&spec).await.unwrap();
+        let out = run_needrestart_list(&spec, None, None).await.unwrap();
         assert_eq!(out.exit_code, 0);
         assert!(!out.stdout.contains("NEEDRESTART-"), "raw: {}", out.stdout);
         assert!(out
@@ -4376,9 +4535,7 @@ mod tests {
             .contains("Services that need a restart (1):\n  dbus.service"));
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let out = execute_spec_with_options(&spec, None, Some(tx))
-            .await
-            .unwrap();
+        let out = run_needrestart_list(&spec, None, Some(tx)).await.unwrap();
         let mut lines = Vec::new();
         while let Ok(line) = rx.try_recv() {
             lines.push(line);
@@ -4399,7 +4556,7 @@ mod tests {
     #[tokio::test]
     async fn needrestart_output_without_batch_lines_fails_the_action() {
         let spec = needrestart_spec("printf", &["%s", "unexpected\n"]);
-        let out = execute_spec(&spec).await.unwrap();
+        let out = run_needrestart_list(&spec, None, None).await.unwrap();
         assert_eq!(out.exit_code, 1, "{out:?}");
         assert!(out.stderr.contains("no NEEDRESTART-VER line"), "{out:?}");
         assert!(!out.stdout.contains("Nothing needs a restart"), "{out:?}");

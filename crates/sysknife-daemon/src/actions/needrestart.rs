@@ -148,6 +148,15 @@ pub fn unreadable_version_message(minimum: &str, detail: &str) -> String {
     )
 }
 
+/// Refusal for a spec the preflight cannot check: anything but sudo running
+/// needrestart by absolute path.
+pub fn unchecked_command_message(command: &str) -> String {
+    format!(
+        "NeedrestartList checks only `sudo /path/to/needrestart ...` before running it \
+         as root, not {command:?}, so it did not run it."
+    )
+}
+
 /// Refusal on a release with no known minimum.
 pub fn unknown_release_message(release: Option<&str>) -> String {
     let known = MINIMUM_PATCHED_VERSIONS
