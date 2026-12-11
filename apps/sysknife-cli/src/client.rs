@@ -77,6 +77,34 @@ impl ExecuteFailure {
 
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// One `query_state` reply, with every field a caller might need (#619).
+///
+/// `doctor` needs the fingerprint from the same round trip it already makes for
+/// connectivity, so the fingerprint costs it nothing extra. Keeping the three
+/// fields together is what lets `state_with_distro` stay a thin wrapper and its
+/// callers — `mcp_server.rs` and the existing tests — remain untouched.
+pub(crate) struct StateSnapshot {
+    pub state: CuratedState,
+    pub distro: Option<DistroId>,
+    pub audit_key_fingerprint: Option<String>,
+}
+
+/// Read `audit_key_fingerprint` out of a `state` object, tolerating everything an
+/// older or partial daemon can do.
+///
+/// Absence, `null`, a non-string and the empty string all yield `None`. The empty
+/// string is folded in on purpose: the daemon never emits `Some("")`, so a stray
+/// one is a bug on the other side, and treating it as "reported, blank" would be
+/// indistinguishable from "reported nothing" to a pinned caller anyway.
+fn fingerprint_field(state: &Value) -> Option<String> {
+    state
+        .get("audit_key_fingerprint")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 /// Distribution used for planning and tool discovery, with diagnostic provenance.
 pub(crate) struct TargetDistro {
     pub distro: Option<DistroId>,
@@ -490,9 +518,19 @@ impl DaemonClient {
     }
 
     /// One QueryState exchange supplies both connectivity and target identity.
+    ///
+    /// Thin wrapper over [`Self::state_snapshot`] for the callers that want only
+    /// the state and the distro; the signature predates the fingerprint and is
+    /// kept so `mcp_server.rs` and the existing tests are untouched.
     pub(crate) fn state_with_distro(
         &self,
     ) -> Result<(CuratedState, Option<DistroId>), PlanningError> {
+        self.state_snapshot().map(|s| (s.state, s.distro))
+    }
+
+    /// One QueryState exchange, keeping every field of the reply that a caller
+    /// might need.
+    pub(crate) fn state_snapshot(&self) -> Result<StateSnapshot, PlanningError> {
         let mut stream = self.connect_sync()?;
 
         let req = serde_json::to_vec(&serde_json::json!({
@@ -537,7 +575,12 @@ impl DaemonClient {
                 let distro = s
                     .get("host_distro")
                     .and_then(|d| serde_json::from_value(d.clone()).ok());
-                Ok((state, distro))
+                let audit_key_fingerprint = fingerprint_field(s);
+                Ok(StateSnapshot {
+                    state,
+                    distro,
+                    audit_key_fingerprint,
+                })
             }
             Some("error_response") => Err(PlanningError::StateUnavailable(format!(
                 "daemon error: {}",
@@ -571,6 +614,57 @@ impl DaemonClient {
             // as a machine-id that matches anything.
             .filter(|s| !s.is_empty())
             .map(String::from)
+    }
+
+    /// Read the daemon's audit-key fingerprint for the pin (#619).
+    ///
+    /// The two outcomes are deliberately different, because they send an operator
+    /// to different fixes:
+    ///
+    /// * `Err` — the exchange itself failed (connect, write, read, or a reply that
+    ///   is not a `state_response`). The caller reports the daemon as unreachable.
+    /// * `Ok(None)` — the daemon answered and did not report a fingerprint: an
+    ///   older build, or an empty field. This is the trap `check_pin` fails on.
+    ///
+    /// Collapsing both into `None`, as this first did, made `doctor` diagnose a
+    /// stopped daemon as "an older daemon … or unset the pin" — the wrong message,
+    /// with advice that switches the guard off.
+    pub fn audit_key_fingerprint(&self) -> Result<Option<String>, PlanningError> {
+        let mut stream = self.connect_sync()?;
+        let req = serde_json::to_vec(&serde_json::json!({
+            "type": "query_state",
+            "request_id": "cli-audit-key-fingerprint"
+        }))
+        .map_err(|e| PlanningError::StateUnavailable(format!("serialize: {e}")))?;
+        stream
+            .write_frame(&req)
+            .map_err(|e| PlanningError::StateUnavailable(format!("send: {e}")))?;
+        let raw = stream
+            .read_frame()
+            .map_err(|e| PlanningError::StateUnavailable(format!("recv: {e}")))?;
+        let resp: Value = serde_json::from_slice(&raw)
+            .map_err(|e| PlanningError::StateUnavailable(format!("parse: {e}")))?;
+        // A daemon that answered with an error, or with no state object at all,
+        // did not decline to report a fingerprint — the probe never got that far.
+        match resp["type"].as_str() {
+            Some("state_response") => {}
+            Some("error_response") => {
+                return Err(PlanningError::StateUnavailable(format!(
+                    "daemon error: {}",
+                    resp["message"].as_str().unwrap_or("no message")
+                )))
+            }
+            other => {
+                return Err(PlanningError::StateUnavailable(format!(
+                    "unexpected response type: {}",
+                    other.unwrap_or("none")
+                )))
+            }
+        }
+        let state = resp.get("state").ok_or_else(|| {
+            PlanningError::StateUnavailable("missing state in query_state reply".into())
+        })?;
+        Ok(fingerprint_field(state))
     }
 
     fn query_action_inner(

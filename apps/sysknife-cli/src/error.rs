@@ -116,6 +116,45 @@ pub enum CliError {
         shortened_note: String,
     },
 
+    /// `SYSKNIFE_DAEMON_KEY` is set and the daemon that answered holds a different
+    /// audit key (#619).
+    ///
+    /// Exit code **4**, not 1. The daemon that answered is not the one the operator
+    /// pinned — that is a daemon/configuration mismatch, not "the operator said no".
+    /// Keeping it out of the `1` bucket stops a script that treats 1 as "declined to
+    /// act" from reading a possible substitution as a refusal.
+    ///
+    /// The `audit` subcommands do **not** use this: they have a documented 0/1/2
+    /// contract and route a pin failure through `cannot_verify_all` → 2, so that two
+    /// exit-code contracts stay separate and each keeps its documented meaning.
+    #[error(
+        "refusing to use the daemon at the configured socket: its audit-key fingerprint does \
+         not match SYSKNIFE_DAEMON_KEY.\n  expected: {expected}\n  actual:   {actual}"
+    )]
+    DaemonKeyMismatch { expected: String, actual: String },
+
+    /// A pin is set and the daemon reported no fingerprint (#619).
+    ///
+    /// The trap the issue names: an older daemon omits the field, and "it did not
+    /// tell me" must never be read as "it matches". Exit code 4 for the same reason
+    /// as [`Self::DaemonKeyMismatch`].
+    #[error(
+        "refusing to use the daemon at the configured socket: SYSKNIFE_DAEMON_KEY is set but \
+         the daemon reported no audit-key fingerprint (an older daemon). Restart a daemon \
+         that reports one, or unset the pin.\n  expected: {expected}"
+    )]
+    DaemonKeyUnreported { expected: String },
+
+    /// `SYSKNIFE_DAEMON_KEY` is set but is not a fingerprint (#619).
+    ///
+    /// Exit code 4, and checked before any I/O: a typo must not silently disable the
+    /// guard, and it must not open the socket either.
+    #[error(
+        "SYSKNIFE_DAEMON_KEY is not a fingerprint: expected 64 lowercase hexadecimal \
+         characters, got {value:?}"
+    )]
+    DaemonKeyPinMalformed { value: String },
+
     /// Produced by subcommands that have their own exit-code semantics (e.g.
     /// `sysknife audit verify` uses 0/1/2). The wrapped value is the literal
     /// exit code the process should return.
@@ -140,6 +179,11 @@ impl CliError {
             Self::ExecutionFailed(_) | Self::TimedOut(_) => 2,
             Self::PlanningFailed(_) => 3,
             Self::ConfigOrDaemon(_) => 4,
+            // The daemon that answered is not the one that was pinned: a
+            // daemon/config mismatch, same bucket as `ConfigOrDaemon` (#619).
+            Self::DaemonKeyMismatch { .. }
+            | Self::DaemonKeyUnreported { .. }
+            | Self::DaemonKeyPinMalformed { .. } => 4,
             Self::NeedsReboot(_) => 5,
             Self::Exit(code) => *code,
         }
@@ -227,5 +271,65 @@ mod tests {
     #[test]
     fn exit_code_config_or_daemon_is_4() {
         assert_eq!(CliError::ConfigOrDaemon("nope".into()).exit_code(), 4);
+    }
+
+    /// #619 — all three pin failures are daemon/config mismatches, not refusals.
+    /// A script that treats exit 1 as "the operator declined" must not see a
+    /// possibly-substituted daemon as the same answer.
+    #[test]
+    fn exit_code_daemon_key_failures_are_4_not_1() {
+        let cases = [
+            CliError::DaemonKeyMismatch {
+                expected: "aa".into(),
+                actual: "bb".into(),
+            },
+            CliError::DaemonKeyUnreported {
+                expected: "aa".into(),
+            },
+            CliError::DaemonKeyPinMalformed {
+                value: "abc".into(),
+            },
+        ];
+        for error in cases {
+            assert_eq!(error.exit_code(), 4, "{error} must exit 4");
+            assert_ne!(error.exit_code(), 1, "{error} is not a refusal");
+        }
+    }
+
+    /// The refusal has to name both keys, or the operator cannot tell a typo in the
+    /// pin from a swapped daemon.
+    #[test]
+    fn daemon_key_mismatch_message_names_both_values() {
+        let message = CliError::DaemonKeyMismatch {
+            expected: "expected-value".into(),
+            actual: "actual-value".into(),
+        }
+        .to_string();
+        assert!(message.contains("expected-value"), "{message}");
+        assert!(message.contains("actual-value"), "{message}");
+        assert!(
+            message.contains("SYSKNIFE_DAEMON_KEY"),
+            "names the variable to fix: {message}"
+        );
+    }
+
+    /// The trap's message must say the daemon reported *nothing*, not that it
+    /// reported something wrong — the fix is different.
+    #[test]
+    fn daemon_key_unreported_message_explains_the_absent_field() {
+        let message = CliError::DaemonKeyUnreported {
+            expected: "expected-value".into(),
+        }
+        .to_string();
+        assert!(
+            message.contains("no audit-key fingerprint"),
+            "must say nothing was reported: {message}"
+        );
+        assert!(message.contains("older daemon"), "{message}");
+        assert!(message.contains("expected-value"), "{message}");
+        assert!(
+            message.to_lowercase().contains("unset"),
+            "offers the way out: {message}"
+        );
     }
 }

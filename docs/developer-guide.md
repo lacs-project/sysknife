@@ -344,6 +344,9 @@ Config file: `~/.config/sysknife/config.toml` (created manually, optional):
 [daemon]
 socket   = "/run/sysknife/daemon.sock"    # raw path, not URI
 database = "/var/lib/sysknife/daemon.sqlite"
+# Optional audit-key pin (#619): the SHA-256 fingerprint `sysknife doctor`
+# prints as `audit key`. An older daemon that reports none fails the pin.
+# daemon_key = "3a7f1c9e5b2d8046f1c3a5e7b9d0f2a4c6e8b0d2f4a6c8e0b2d4f6a8c0e2b4d6"
 
 [llm]
 provider   = "ollama"                 # ollama | anthropic | openai | gemini | groq | deepseek | mistral | xai
@@ -359,6 +362,7 @@ Config file values act as defaults. Environment variables always win.
 | `SYSKNIFE_LISTEN_URI` | `$XDG_RUNTIME_DIR/sysknife/daemon.sock` (prod: `/run/sysknife/daemon.sock`) | Daemon socket URI (where the daemon binds) |
 | `SYSKNIFE_SOCKET` | falls back to the same default as `SYSKNIFE_LISTEN_URI` | CLI / MCP-server socket override — where the client dials (`unix://`, `vsock://`, or a bare path) |
 | `SYSKNIFE_DATABASE_PATH` | `$XDG_STATE_HOME/sysknife/daemon.sqlite` (fallback `~/.local/state/sysknife/daemon.sqlite`) | SQLite database path |
+| `SYSKNIFE_DAEMON_KEY` | — | Pin the audit key this host trusts (`sysknife doctor`'s `audit key` fingerprint). A daemon that reports no fingerprint fails the pin (#619) |
 | `SYSKNIFE_LLM_PROVIDER` | auto-detect | `anthropic`, `openai`, `gemini`, `ollama`, `groq`, `deepseek`, `mistral`, or `xai` |
 | `ANTHROPIC_API_KEY` | — | Required for the Anthropic provider |
 | `OPENAI_API_KEY` | — | Required for the OpenAI provider |

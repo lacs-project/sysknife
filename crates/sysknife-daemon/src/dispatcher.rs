@@ -1515,6 +1515,10 @@ async fn dispatch_loop<S>(
                     framed,
                     Arc::clone(&runner),
                     state.host_distro.clone(),
+                    // The fingerprint lives on `DaemonState`, not on the collected
+                    // snapshot, for the same reason `host_distro` does: collection
+                    // runs subprocesses and has no access to the daemon's key.
+                    Some(state.audit_key_fingerprint.clone()),
                     request_id,
                 )
                 .await
@@ -1809,6 +1813,7 @@ async fn handle_query_state(
     framed: &mut FramedStream<impl AsyncRead + AsyncWrite + Unpin>,
     runner: Arc<dyn CommandRunner + Send + Sync>,
     host_distro: Option<sysknife_core::distro::DistroId>,
+    audit_key_fingerprint: Option<String>,
     request_id: &str,
 ) -> Result<(), HandlerError> {
     // collect_state uses std::process::Command (blocking). Offload to the
@@ -1823,6 +1828,7 @@ async fn handle_query_state(
         }
     };
     collected.host_distro = host_distro;
+    collected.audit_key_fingerprint = audit_key_fingerprint;
     send_response(
         framed,
         &DaemonResponse::StateResponse {

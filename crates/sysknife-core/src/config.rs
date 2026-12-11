@@ -68,6 +68,12 @@ pub struct DaemonSection {
     pub socket: Option<String>,
     /// SQLite database path. Maps to `SYSKNIFE_DATABASE_PATH`.
     pub database: Option<String>,
+    /// SHA-256 fingerprint of the audit key this host is pinned to. Maps to
+    /// `SYSKNIFE_DAEMON_KEY` (#619).
+    ///
+    /// One pin for the host, never per-inventory-host: per-host pins are an
+    /// inventory property and arrive with the fleet commands (#617 Phase 1, #654).
+    pub daemon_key: Option<String>,
 }
 
 /// `[storage]` section. Selects the audit-log backend.
@@ -389,6 +395,12 @@ impl LacsConfig {
             }
             if let Some(db) = &daemon.database {
                 set_if_absent("SYSKNIFE_DATABASE_PATH", db);
+            }
+            // #619. The CLI and MCP server refuse to use a daemon whose audit-key
+            // fingerprint is not this one. An explicit env var still wins, so one
+            // command can be pinned to a different host without editing the file.
+            if let Some(key) = &daemon.daemon_key {
+                set_if_absent("SYSKNIFE_DAEMON_KEY", key);
             }
         }
 
@@ -735,6 +747,82 @@ checkpoint_db = "postgres://sysknife@anchor-host/anchors"
             std::env::remove_var("SYSKNIFE_CHECKPOINT_DB");
         }
         assert_eq!(winner, "postgres://other-host/anchors");
+    }
+
+    /// #619 — `[daemon] daemon_key` maps to `SYSKNIFE_DAEMON_KEY`, so an operator
+    /// who configured the pin in the file gets it without exporting anything, and
+    /// an explicit env var still wins. Mirrors `checkpoint_db_maps_to_env_and_env_wins`:
+    /// the same three-step rule (file sets it, explicit env wins, absent section
+    /// sets nothing) applies to every knob added to this file.
+    #[test]
+    fn daemon_key_maps_to_env_and_env_wins() {
+        const KEY: &str = "3a7f1c9e5b2d8046f1c3a5e7b9d0f2a4c6e8b0d2f4a6c8e0b2d4f6a8c0e2b4d6";
+        const OTHER: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysknife_dir = dir.path().join("sysknife");
+        std::fs::create_dir_all(&sysknife_dir).unwrap();
+        std::fs::write(
+            sysknife_dir.join("config.toml"),
+            format!("[daemon]\ndaemon_key = {KEY:?}\n"),
+        )
+        .unwrap();
+
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", dir.path());
+            std::env::remove_var("SYSKNIFE_DAEMON_KEY");
+        }
+        let cfg = LacsConfig::load();
+        assert_eq!(
+            cfg.daemon.as_ref().and_then(|d| d.daemon_key.as_deref()),
+            Some(KEY),
+            "the section must parse the key"
+        );
+        cfg.apply_defaults_to_env();
+        let mapped = std::env::var("SYSKNIFE_DAEMON_KEY").unwrap();
+        assert_eq!(mapped, KEY, "the file value must reach the environment");
+
+        // An explicit env var wins over the file.
+        unsafe {
+            std::env::set_var("SYSKNIFE_DAEMON_KEY", OTHER);
+        }
+        cfg.apply_defaults_to_env();
+        let winner = std::env::var("SYSKNIFE_DAEMON_KEY").unwrap();
+        unsafe {
+            std::env::remove_var("XDG_CONFIG_HOME");
+            std::env::remove_var("SYSKNIFE_DAEMON_KEY");
+        }
+        assert_eq!(winner, OTHER, "env var must win over config file");
+    }
+
+    /// A config with no `[daemon]` section, or one without `daemon_key`, must not
+    /// invent a pin: setting the variable to the empty string would make every
+    /// command see a malformed pin and refuse.
+    #[test]
+    fn an_absent_daemon_key_sets_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysknife_dir = dir.path().join("sysknife");
+        std::fs::create_dir_all(&sysknife_dir).unwrap();
+        std::fs::write(
+            sysknife_dir.join("config.toml"),
+            "[daemon]\nsocket = \"/run/sysknife/daemon.sock\"\n",
+        )
+        .unwrap();
+
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", dir.path());
+            std::env::remove_var("SYSKNIFE_DAEMON_KEY");
+        }
+        let cfg = LacsConfig::load();
+        cfg.apply_defaults_to_env();
+        let mapped = std::env::var("SYSKNIFE_DAEMON_KEY").ok();
+        unsafe {
+            std::env::remove_var("XDG_CONFIG_HOME");
+            std::env::remove_var("SYSKNIFE_LISTEN_URI");
+        }
+        assert_eq!(mapped, None, "no key in the file must mean no pin at all");
     }
 
     #[test]

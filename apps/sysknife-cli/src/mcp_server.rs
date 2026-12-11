@@ -453,6 +453,13 @@ pub struct DoctorReport {
     /// Detected Linux distribution, e.g. `"Ubuntu 24.04"` or `"Fedora 41"`.
     /// Set to `"unknown"` when neither daemon nor local detection supplies it.
     pub distro: String,
+    /// SHA-256 fingerprint of the daemon's audit public key, hex (#619).
+    ///
+    /// The same value `sysknife doctor` prints and `SYSKNIFE_DAEMON_KEY` pins. `None`
+    /// for a daemon that does not report one, which an agent should treat as "cannot
+    /// be pinned" rather than "matches".
+    #[serde(default)]
+    pub audit_key_fingerprint: Option<String>,
     /// Whether the distro came from the daemon or the compatibility fallback.
     #[serde(default)]
     pub distro_source: String,
@@ -1521,16 +1528,18 @@ async fn doctor_at_socket(socket: SocketTarget) -> DoctorReport {
 
     // Daemon connectivity — `curated_state` is sync, so spawn_blocking.
     let client = DaemonClient::new(socket);
-    let (daemon_reachable, remote_distro) =
-        match tokio::task::spawn_blocking(move || client.state_with_distro()).await {
-            Ok(Ok((_, distro))) => (true, distro),
+    // `state_snapshot` rather than `state_with_distro`: the audit-key fingerprint
+    // rides on the round trip this tool already makes (#619).
+    let (daemon_reachable, remote_distro, audit_key_fingerprint) =
+        match tokio::task::spawn_blocking(move || client.state_snapshot()).await {
+            Ok(Ok(snapshot)) => (true, snapshot.distro, snapshot.audit_key_fingerprint),
             Ok(Err(e)) => {
                 warnings.push(format!("daemon unreachable: {e}"));
-                (false, None)
+                (false, None, None)
             }
             Err(e) => {
                 warnings.push(format!("daemon ping join error: {e}"));
-                (false, None)
+                (false, None, None)
             }
         };
     let target = crate::client::TargetDistro::resolve(remote_distro);
@@ -1571,6 +1580,7 @@ async fn doctor_at_socket(socket: SocketTarget) -> DoctorReport {
         brain_provider,
         brain_model,
         distro,
+        audit_key_fingerprint,
         distro_source: target.source.into(),
         audit_db_path,
         audit_chain_status,
@@ -2209,6 +2219,9 @@ mod boundary_tests {
             brain_provider: "anthropic".to_string(),
             brain_model: "claude-sonnet-4-6".to_string(),
             distro: "Ubuntu 24.04".to_string(),
+            audit_key_fingerprint: Some(
+                "3a7f1c9e5b2d8046f1c3a5e7b9d0f2a4c6e8b0d2f4a6c8e0b2d4f6a8c0e2b4d6".to_string(),
+            ),
             distro_source: "daemon".to_string(),
             audit_db_path: "/var/lib/sysknife/daemon.sqlite".to_string(),
             audit_chain_status: "intact".to_string(),
