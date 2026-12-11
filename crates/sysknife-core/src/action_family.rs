@@ -139,11 +139,15 @@ pub const DEBIAN_ONLY_ACTIONS: &[&str] = &[
 /// CheckPendingReboot relies on Ubuntu's update-notifier sentinel. Until a
 /// Debian producer is validated, do not interpret a missing sentinel there as
 /// evidence that no reboot is needed. Debian eligibility is unchanged.
+///
+/// NeedrestartList's batch format was checked on Ubuntu 22.04 and 24.04 only
+/// (#681); Debian ships needrestart too, but its versions were not checked.
 pub const UBUNTU_ONLY_ACTIONS: &[&str] = &[
     "UnattendedUpgradesStatus",
     "AddPpa",
     "RemovePpa",
     "CheckPendingReboot",
+    "NeedrestartList",
     "UbuntuReleaseUpgrade",
     "ProStatus",
     "ProSecurityStatus",

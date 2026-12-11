@@ -681,6 +681,7 @@ const MCP_READ_ONLY_ACTIONS: &[&str] = &[
     "ListContainers",
     "GetContainerInfo",
     "CheckPendingReboot",
+    "NeedrestartList",
     "AppArmorStatus",
     "CloudInitStatus",
     "Fail2banStatus",
@@ -3029,8 +3030,8 @@ mod tests {
             classified, observer_actions,
             "every Observer-callable action must be explicitly classified as read-only or mutating"
         );
-        assert_eq!(observer_actions.len(), 68);
-        assert_eq!(read_only.len(), 67);
+        assert_eq!(observer_actions.len(), 69);
+        assert_eq!(read_only.len(), 68);
         assert_eq!(mutating, BTreeSet::from(["AptUpdate"]));
     }
 
