@@ -141,6 +141,11 @@ filters. This tool is read-only and does not require a plan or receipt.
 Check daemon connectivity, active brain configuration, audit storage, and a
 quick audit-chain status. This tool is read-only.
 
+`audit_key_fingerprint` is the SHA-256 fingerprint of the daemon's audit public
+key — the same value `sysknife doctor` prints as `audit key` and the one
+`SYSKNIFE_DAEMON_KEY` pins. It is `null` for a daemon that does not report one;
+treat that as "this key cannot be pinned", never as a match.
+
 ### `sysknife_audit_verify`
 
 Verify the Ed25519-signed audit chain and report `intact`, `broken`, or
