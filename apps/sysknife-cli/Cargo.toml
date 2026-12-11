@@ -31,6 +31,9 @@ owo-colors = { version = "4", features = ["supports-colors"] }
 rustyline = { version = "19", features = ["with-file-history"] }
 
 rmcp = { version = "3", features = ["transport-io"] }
+# Constant-time comparison for the daemon-key pin (#619), per CONTRIBUTING's
+# trust-boundary rule 6.
+subtle = "2"
 serde_json = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 toml = { workspace = true }

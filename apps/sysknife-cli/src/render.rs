@@ -369,12 +369,23 @@ pub fn print_success(elapsed_secs: f32, log: &Logger) {
 // ---------------------------------------------------------------------------
 
 /// Print a successful `sysknife doctor` report via `log`.
+///
+/// `audit_key_fingerprint` is `None` for a daemon that does not report one. That
+/// prints as `unknown` and does **not** affect the exit code: an older daemon is a
+/// healthy setup, and `doctor` is what you run to find out why something else
+/// failed. The fingerprint only blocks a run when `SYSKNIFE_DAEMON_KEY` is set, and
+/// then at the pin, with its own message. Same rule as the distro fallback.
+///
+/// The full 64 characters are printed, not a prefix: the value exists to be pasted
+/// into the pin (or compared against one on another host), and a shortened
+/// fingerprint cannot be pasted.
 pub fn print_doctor_ok(
     socket: &str,
     host: &str,
     provider: &str,
     model: &str,
     distro: &str,
+    audit_key_fingerprint: Option<&str>,
     log: &Logger,
 ) {
     log.println(&format!(
@@ -386,6 +397,10 @@ pub fn print_doctor_ok(
     log.println(&format!("  provider  {provider}"));
     log.println(&format!("  model     {model}"));
     log.println(&format!("  distro    {distro}"));
+    match audit_key_fingerprint {
+        Some(fingerprint) => log.println(&format!("  audit key {fingerprint}")),
+        None => log.println("  audit key unknown (daemon reported no fingerprint)"),
+    }
 }
 
 /// Announce a planning request on a terminal-less stderr.
@@ -734,6 +749,7 @@ mod tests {
             "anthropic",
             "claude-sonnet-4-6",
             "fedora",
+            Some("3a7f1c9e5b2d8046f1c3a5e7b9d0f2a4c6e8b0d2f4a6c8e0b2d4f6a8c0e2b4d6"),
             &log,
         );
         let rendered = std::fs::read_to_string(&path).expect("logger tee");
@@ -749,11 +765,12 @@ mod tests {
                     .or_else(|| trimmed.strip_prefix("provider ").map(|_| "provider"))
                     .or_else(|| trimmed.strip_prefix("model ").map(|_| "model"))
                     .or_else(|| trimmed.strip_prefix("distro ").map(|_| "distro"))
+                    .or_else(|| trimmed.strip_prefix("audit key ").map(|_| "audit key"))
             })
             .collect();
         assert_eq!(
             labels,
-            ["socket", "host", "provider", "model", "distro"],
+            ["socket", "host", "provider", "model", "distro", "audit key"],
             "doctor field labels must match docs/cli.md sample order; got: {rendered}"
         );
 

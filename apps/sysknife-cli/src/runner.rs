@@ -1046,7 +1046,10 @@ pub async fn run_doctor(
 
     // `curated_state` is a blocking sync call; use spawn_blocking so the
     // multi-threaded runtime is not blocked on one thread indefinitely.
-    let state_result = tokio::task::spawn_blocking(move || client.state_with_distro())
+    //
+    // `state_snapshot` rather than `state_with_distro`: the fingerprint rides on the
+    // round trip doctor already makes, so printing it costs no extra I/O (#619).
+    let state_result = tokio::task::spawn_blocking(move || client.state_snapshot())
         .await
         .map_err(|e| CliError::ConfigOrDaemon(format!("join: {e}")))?;
 
@@ -1054,7 +1057,7 @@ pub async fn run_doctor(
         state_result
             .as_ref()
             .ok()
-            .and_then(|(_, distro)| distro.clone()),
+            .and_then(|snapshot| snapshot.distro.clone()),
     );
     let distro_label = target.label();
     if !json_out {
@@ -1089,7 +1092,9 @@ pub async fn run_doctor(
     };
 
     match state_result {
-        Ok((state, _)) => {
+        Ok(snapshot) => {
+            let state = &snapshot.state;
+            let fingerprint = snapshot.audit_key_fingerprint.as_deref();
             if json_out {
                 let out = json!({
                     "ok": true,
@@ -1099,6 +1104,13 @@ pub async fn run_doctor(
                     "model": model,
                     "distro": distro_label,
                     "distro_source": target.source,
+                    // `null` for a daemon that does not report one. An absent
+                    // fingerprint must NOT change the exit code: an older daemon is a
+                    // healthy setup, and this field is informational here. It only
+                    // blocks a run when `SYSKNIFE_DAEMON_KEY` is set, and then in
+                    // `enforce_daemon_pin` before any subcommand runs. Same rule and
+                    // same reasoning as the distro fallback above.
+                    "audit_key_fingerprint": fingerprint,
                     "warnings": warnings,
                 });
                 log.println(&serde_json::to_string(&out).expect("static JSON"));
@@ -1109,6 +1121,7 @@ pub async fn run_doctor(
                     &provider,
                     &model,
                     &distro_label,
+                    fingerprint,
                     log,
                 );
                 if let Some(w) = &config_warning {
@@ -1369,6 +1382,22 @@ fn verify_export(path: &std::path::Path, pubkey: Option<&std::path::Path>) -> Au
                 key_path.display()
             )
         })?;
+        // The daemon-key pin (#619), key-file arm. `--from` is the offline auditor
+        // path and works with no daemon at all, which is exactly why the issue names
+        // it: the operator copied a `.pub` by hand and has no other way to check it
+        // is the live daemon's key. Checking here means the pin holds on a machine
+        // that never opens the socket.
+        //
+        // A wrong pin is an "we could not establish anything" answer, so it goes
+        // down the same `cannot_verify_all` → exit 2 route as every other
+        // unverifiable cause: the chain is not being called broken.
+        if let Some(reason) = crate::daemon_pin::check_key_file_pin(
+            crate::daemon_pin::pin_from_env().as_deref(),
+            key.trim(),
+            &key_path.display().to_string(),
+        ) {
+            return Err(reason);
+        }
         let file = std::fs::File::open(path)
             .map_err(|e| format!("audit export {} could not be read: {e}", path.display()))?;
         let document: AuditExport = serde_json::from_reader(std::io::BufReader::new(file))
@@ -1420,7 +1449,31 @@ pub(crate) async fn run_audit_verify_with_store(
     // `$SYSKNIFE_AUDIT_KEY_PATH`).
     let verifier = if let Some(pubkey_path) = args.pubkey.as_ref() {
         match std::fs::read_to_string(pubkey_path) {
-            Ok(contents) => Verifier::Public(contents.trim().to_string()),
+            Ok(contents) => {
+                // The daemon-key pin (#619), key-file arm. Checked before any
+                // verification work: an auditor who verifies with the wrong host's
+                // `.pub` gets a confident "intact" that proves nothing about this
+                // host, so the pin has to refuse first.
+                //
+                // Exit 2, not 4: `audit verify` has a documented 0/1/2 contract, and
+                // "I could not establish the key is the one you pinned" is the same
+                // class as a missing key file. The chain is not being called broken.
+                if let Some(reason) = crate::daemon_pin::check_key_file_pin(
+                    crate::daemon_pin::pin_from_env().as_deref(),
+                    contents.trim(),
+                    &pubkey_path.display().to_string(),
+                ) {
+                    emit_verification(
+                        &args,
+                        log,
+                        &cannot_verify_all(reason),
+                        &label_for_diag,
+                        None,
+                    );
+                    return Err(CliError::Exit(2));
+                }
+                Verifier::Public(contents.trim().to_string())
+            }
             Err(e) => {
                 let reason = format!(
                     "public key file {} could not be read: {e}",
@@ -1466,7 +1519,29 @@ pub(crate) async fn run_audit_verify_with_store(
         }
 
         match AuditKey::load_or_generate(&key_path) {
-            Ok(k) => Verifier::Private(Box::new(k)),
+            Ok(k) => {
+                // The daemon-key pin (#619), key-file arm, private-key branch. The
+                // key this command is about to trust is the one on disk; its public
+                // half is what a client pins. A mismatch here is the confusing case —
+                // the operator pointed the CLI at a key file that is not the pin's —
+                // so refusing names both and routes to exit 2 with the rest of the
+                // unverifiable causes.
+                if let Some(reason) = crate::daemon_pin::check_key_file_pin(
+                    crate::daemon_pin::pin_from_env().as_deref(),
+                    &k.verifying_key_hex(),
+                    &key_path.display().to_string(),
+                ) {
+                    emit_verification(
+                        &args,
+                        log,
+                        &cannot_verify_all(reason),
+                        &label_for_diag,
+                        None,
+                    );
+                    return Err(CliError::Exit(2));
+                }
+                Verifier::Private(Box::new(k))
+            }
             Err(e) => {
                 let reason = format!("audit key load failed: {e}");
                 emit_verification(
@@ -1558,6 +1633,19 @@ pub async fn run_audit_checkpoint(
         eprintln!("audit key load failed: {e}");
         CliError::Exit(2)
     })?;
+
+    // The daemon-key pin (#619), key-file arm. `checkpoint` signs with this key and
+    // anchors the result off-box, so a checkpoint taken with the wrong host's key is
+    // worse than no checkpoint: it is a durable, signed, wrong answer. The key is
+    // already loaded here, so the check is free.
+    if let Some(reason) = crate::daemon_pin::check_key_file_pin(
+        crate::daemon_pin::pin_from_env().as_deref(),
+        &key.verifying_key_hex(),
+        &key_path.display().to_string(),
+    ) {
+        eprintln!("{reason}");
+        return Err(CliError::Exit(2));
+    }
 
     // Read the current chain tip from the store `[storage]` selects (#558).
     let rows = if let Some(storage) = postgres_storage {
