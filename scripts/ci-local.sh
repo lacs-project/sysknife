@@ -342,6 +342,7 @@ run_hygiene_group() {
     run_step 'hygiene: check_repo_completeness.sh' bash "$repo_root/scripts/check_repo_completeness.sh"
     run_step 'hygiene: check_test_reachability.sh' bash "$repo_root/scripts/check_test_reachability.sh"
     run_step 'hygiene: check_release_versions.sh' bash "$repo_root/scripts/check_release_versions.sh"
+    run_step 'hygiene: check_audit_denies_yanked.sh' bash "$repo_root/scripts/check_audit_denies_yanked.sh"
     # The pull-request-only check in CI, against the ref a pull request would
     # target. It exits 2 and fails here when that ref does not resolve.
     local base_ref="${SYSKNIFE_BASE_REF:-origin/main}"
@@ -391,7 +392,10 @@ run_security_group() {
         # silent re-acceptance if a future bump drags the crate back in." That is
         # precisely what this file was doing -- arming that re-acceptance inside
         # the tool contributors run to find out whether CI will pass.
-        run_step 'security: cargo audit' cargo audit
+        #
+        # --deny yanked is the same flag as in CI: a yanked crate in Cargo.lock is
+        # only a warning to plain cargo audit (lacs-project/sysknife#524).
+        run_step 'security: cargo audit' cargo audit --deny yanked
     else
         record_missing_ci_tool cargo-audit 'security: cargo audit -- SKIPPED (cargo-audit not found; install: cargo install cargo-audit --locked)'
     fi

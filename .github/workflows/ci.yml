@@ -173,6 +173,12 @@ jobs:
       - name: Check scheduled Cargo audit workflow
         run: bash tests/release/cargo-audit-schedule.test.sh
 
+      - name: Check the audit denies yanked crates everywhere it runs
+        run: bash scripts/check_audit_denies_yanked.sh
+
+      - name: Test the yanked-crate guard
+        run: bash tests/release/audit-denies-yanked.test.sh
+
       - name: Check every timeout-capable workflow job has a timeout
         run: bash tests/release/workflow-timeouts.test.sh
 
@@ -515,7 +521,13 @@ jobs:
         # The accepted unmaintained/unsound advisories (all GUI-transitive) are
         # catalogued in docs/security/audit-advisories.md; those are warnings,
         # which cargo-audit reports without failing.
-        run: cargo audit
+        #
+        # A yanked crate in Cargo.lock is a warning too, and --deny yanked makes
+        # it a failure: a fresh resolve cannot select a yanked release, so the
+        # lockfile would no longer describe what a new contributor builds. When a
+        # yank upstream turns this red, `cargo update -p <crate>` clears it.
+        # scripts/check_audit_denies_yanked.sh fails if a call loses the flag.
+        run: cargo audit --deny yanked
 
   dependency-review:
     if: github.event_name == 'pull_request'
