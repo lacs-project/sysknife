@@ -62,18 +62,83 @@ actual_fixture_list="$(printf '%s\n' "${fixture_scanned[@]}" | LC_ALL=C sort)"
     fail "shebang fixture scan mismatch: $(printf '%s ' "${fixture_scanned[@]}")"
 
 scripts/shellcheck-files.sh --print-roots >"$tmp/roots"
-roots_seen=0
-while IFS= read -r -d '' root; do
-    roots_seen=$((roots_seen + 1))
-    trigger="$root/**"
-    trigger_count="$(grep -F -c -- "- \"$trigger\"" .github/workflows/e2e.yml || true)"
-    ((trigger_count == 2)) || fail "ShellCheck root $root must trigger both push and pull_request e2e jobs"
-done <"$tmp/roots"
-((roots_seen > 0)) || fail 'shellcheck-files.sh --print-roots produced no roots'
+mapfile -d '' roots <"$tmp/roots"
+((${#roots[@]} > 0)) || fail 'shellcheck-files.sh --print-roots produced no roots'
 
-grep -Fq 'scripts/shellcheck-files.sh >"$file_list"' scripts/ci-local.sh || fail 'ci-local shellcheck must use scripts/shellcheck-files.sh'
+python3 -c 'import yaml' 2>/dev/null || fail 'PyYAML is required to read .github/workflows/e2e.yml'
+
+# The scan only counts if the linter that CI runs uses it. Read e2e.yml as
+# YAML, so a root named only in a comment, a narrowed scan, a swallowed
+# ShellCheck exit or a skipped job does not pass for coverage.
+check_e2e() {
+    python3 - "$1" "${roots[@]}" <<'PYTHON'
+import sys
+
+import yaml
+
+path, roots = sys.argv[1], sys.argv[2:]
+SCAN = 'scripts/shellcheck-files.sh >"$file_list"'
+LINT = 'shellcheck --severity=warning "${files[@]}"'
+problems = []
+try:
+    with open(path, encoding="utf-8") as handle:
+        doc = yaml.safe_load(handle) or {}
+except (OSError, yaml.YAMLError) as error:
+    print(f"cannot read {path}: {error}")
+    sys.exit(1)
+
+# PyYAML reads a bare `on:` key as the boolean True.
+on = doc.get("on", doc.get(True)) or {}
+for event in ("push", "pull_request"):
+    paths = (on.get(event) or {}).get("paths") or []
+    for root in roots:
+        if f"{root}/**" not in paths:
+            problems.append(f"{event}.paths lacks {root}/**")
+
+job = (doc.get("jobs") or {}).get("scripts-lint") or {}
+if not job:
+    problems.append("job scripts-lint is missing")
+for key in ("if", "continue-on-error"):
+    if key in job:
+        problems.append(f"job scripts-lint sets {key}:")
+
+linting = []
+for step in job.get("steps") or []:
+    lines = [line.strip() for line in str(step.get("run") or "").splitlines()]
+    if SCAN in lines and LINT in lines:
+        linting.append(step)
+if len(linting) != 1:
+    problems.append(f"expected one step running {SCAN!r} and {LINT!r} as whole lines, found {len(linting)}")
+for step in linting:
+    for key in ("if", "continue-on-error", "shell"):
+        if key in step:
+            problems.append(f"ShellCheck step sets {key}:")
+
+for problem in problems:
+    print(problem)
+sys.exit(1 if problems else 0)
+PYTHON
+}
+
+if ! e2e_problems="$(check_e2e .github/workflows/e2e.yml)"; then
+    fail "e2e.yml does not lint the scan: ${e2e_problems//$'\n'/; }"
+fi
+
+# Same for ci-local.sh: whole, uncommented lines, so a comment holding the old
+# call next to a narrowed one does not satisfy the check.
+grep -Fxq '    scripts/shellcheck-files.sh >"$file_list" || exit 1' scripts/ci-local.sh ||
+    fail 'ci-local shellcheck must use scripts/shellcheck-files.sh with no arguments'
+grep -Fxq '    shellcheck --severity=warning "${files[@]}"' scripts/ci-local.sh ||
+    fail 'ci-local shellcheck must fail on warnings'
 if grep -Fq -- "-name '*.sh'" scripts/ci-local.sh; then
     fail "ci-local shellcheck must not maintain its own '*.sh' find"
+fi
+
+# Prove the reader refuses: a copy whose ShellCheck exit is swallowed.
+sed 's/shellcheck --severity=warning "\${files\[@\]}"$/& || true/' .github/workflows/e2e.yml >"$tmp/e2e-swallowed.yml"
+cmp -s .github/workflows/e2e.yml "$tmp/e2e-swallowed.yml" && fail 'self-check mutation did not change e2e.yml'
+if check_e2e "$tmp/e2e-swallowed.yml" >/dev/null; then
+    fail 'e2e.yml check accepted a ShellCheck step ending in || true'
 fi
 
 if scripts/shellcheck-files.sh "$tmp/missing-root" >"$tmp/out" 2>"$tmp/err"; then
