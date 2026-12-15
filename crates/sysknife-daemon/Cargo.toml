@@ -73,5 +73,5 @@ sysknife-brain = { path = "../sysknife-brain", version = "0.32.1" }
 # timer firing instead of sleeping for the real duration.
 tokio = { version = "1", features = ["test-util"] }
 serde_json = { workspace = true }
-syslog_loose = "0.23"
+syslog_loose = "0.24"
 tempfile = "3"
