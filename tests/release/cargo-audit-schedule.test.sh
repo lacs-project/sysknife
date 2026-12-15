@@ -5,7 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 
 check_cargo_audit() {
-    python3 - "$1" "$2" <<'PY'
+    python3 - "$1" "$2" "$3" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -31,6 +31,7 @@ def may_continue_on_error(owner):
 
 workflow_path = Path(sys.argv[1])
 ci_path = Path(sys.argv[2])
+repo_root = Path(sys.argv[3])
 
 if not workflow_path.is_file():
     sys.exit("FAIL: scheduled cargo audit workflow is missing")
@@ -146,6 +147,30 @@ for scope, owner in (("job", cargo_job), ("step", audit_step)):
             f"but false, found {owner['continue-on-error']!r}"
         )
 
+# Anything else on the step or the job can stop cargo audit from auditing this
+# lockfile while the step still exits 0: `shell: true {0}` runs `true` on the
+# script file, `working-directory` points it at another Cargo.lock, an `env` that
+# moves CARGO_HOME loads another audit.toml, and `needs` skips the job whenever
+# the job it needs is skipped. Allow only the keys this workflow uses.
+allowed_keys = {
+    "step": ({"name", "run", "if", "continue-on-error"}, audit_step),
+    "job": ({"runs-on", "timeout-minutes", "steps", "if", "continue-on-error"}, cargo_job),
+}
+for scope, (allowed, owner) in allowed_keys.items():
+    extra = sorted(str(key) for key in owner if key not in allowed)
+    if extra:
+        sys.exit(f"FAIL: cargo-audit {scope} sets {', '.join(extra)}, which can stop it auditing")
+
+for key in ("defaults", "env"):
+    if key in workflow:
+        sys.exit(f"FAIL: cargo audit workflow sets {key}, which can stop it auditing")
+
+# cargo audit reads .cargo/audit.toml from the directory it runs in, and an
+# ignore list there silences this workflow and the required security-audit job
+# alike, with no change to either command line.
+if (repo_root / ".cargo" / "audit.toml").exists():
+    sys.exit("FAIL: .cargo/audit.toml exists; list accepted advisories in docs/security/audit-advisories.md instead")
+
 # Preserve least-privilege permissions.
 if permissions != {"contents": "read"}:
     sys.exit("FAIL: cargo audit workflow must have read-only permissions")
@@ -154,7 +179,7 @@ print("Scheduled cargo audit schedule contract passed.")
 PY
 }
 
-check_cargo_audit .github/workflows/cargo-audit.yml .github/workflows/ci.yml
+check_cargo_audit .github/workflows/cargo-audit.yml .github/workflows/ci.yml .
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -173,7 +198,7 @@ run_mutant() {
     fi
     cases=$((cases + 1))
     mutant_rc=0
-    mutant_out="$(check_cargo_audit "$copy" .github/workflows/ci.yml 2>&1)" || mutant_rc=$?
+    mutant_out="$(check_cargo_audit "$copy" .github/workflows/ci.yml . 2>&1)" || mutant_rc=$?
 }
 
 # expect_red NAME EXPECTED_MESSAGE SED_PROGRAM
@@ -213,11 +238,31 @@ expect_red step-continue-expression "cargo-audit step must not set continue-on-e
 expect_red audit-failure-ignored "workflow must run plain cargo audit exactly once" 's/run: cargo audit$/run: cargo audit || true/'
 expect_red cron-weekly "cargo audit must run daily at 06:17 UTC" 's/17 6 \* \* \*/17 6 * * 1/'
 
+expect_red step-shell-true "cargo-audit step sets shell" "${step}        shell: true {0}"
+expect_red step-working-directory "cargo-audit step sets working-directory" "${step}        working-directory: docs"
+expect_red step-env "cargo-audit step sets env" "${step}        env:\n          CARGO_HOME: docs"
+expect_red job-defaults-shell "cargo-audit job sets defaults" "${job}    defaults:\n      run:\n        shell: true {0}"
+expect_red job-needs-skipped "cargo-audit job sets needs" "${job}    needs: other"
+expect_red workflow-defaults-shell "cargo audit workflow sets defaults" '/^jobs:$/i\defaults:\n  run:\n    shell: true {0}'
+expect_red workflow-env "cargo audit workflow sets env" '/^jobs:$/i\env:\n  CARGO_HOME: docs'
+
+# The ignore file lives beside the workflows, not in them, so this case runs
+# the contract on an unchanged workflow from a root that holds one.
+mkdir -p "$work/root/.cargo"
+printf '[advisories]\nignore = ["RUSTSEC-2019-0009"]\n' >"$work/root/.cargo/audit.toml"
+cases=$((cases + 1))
+mutant_rc=0
+mutant_out="$(check_cargo_audit .github/workflows/cargo-audit.yml .github/workflows/ci.yml "$work/root" 2>&1)" || mutant_rc=$?
+if [[ $mutant_rc -eq 0 ]] || ! grep -Fq -- ".cargo/audit.toml exists" <<<"$mutant_out"; then
+    echo "FAIL: an advisory ignore file must be rejected (rc $mutant_rc): $mutant_out" >&2
+    exit 1
+fi
+
 expect_green job-if-true "${job}    if: true"
 expect_green job-if-expression-true "${job}"'    if: ${{ true }}'
 expect_green step-continue-false "${step}        continue-on-error: false"
 
-expected_cases=14
+expected_cases=22
 if [[ $cases -ne $expected_cases ]]; then
     echo "FAIL: ran $cases fixture cases, expected $expected_cases" >&2
     exit 1
