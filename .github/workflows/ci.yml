@@ -215,6 +215,9 @@ jobs:
       - name: Check fail2ban-ban builds a fixed argv
         run: bash tests/release/fail2ban-ban.test.sh
 
+      - name: Check sshd-option-edit verifies the effective value
+        run: bash tests/release/sshd-option-edit.test.sh
+
       - name: Check helper screens refuse a trailing newline
         run: bash tests/release/helper-anchoring.test.sh
 
