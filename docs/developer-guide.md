@@ -31,7 +31,7 @@ environment and covers everything you need to contribute confidently.
 | Python | 3.10+ | usually already present |
 | PyYAML | 6.x | `python3 -m pip install PyYAML` (installed explicitly in CI) |
 | `yamllint` | 1.38.0 | `python3 -m pip install --require-hashes -r tools/ci-python/requirements.txt` (the hash list CI installs from; it also pins PyYAML and `pathspec`) |
-| `cargo-audit` | latest | `cargo install cargo-audit --locked` (the `security-audit` job) |
+| `cargo-audit` | latest | `cargo install cargo-audit --locked` (the `security-audit` job, which runs `cargo audit --deny yanked`) |
 | `markdownlint-cli2` | 0.24.2 | `npm ci --prefix tools/ci-node`, then put `tools/ci-node/node_modules/.bin` on `PATH` (the lockfile CI installs from) |
 | `markdown-link-check` | 3.15.0 | same `npm ci --prefix tools/ci-node` |
 
@@ -128,6 +128,33 @@ The exit code and summary now agree. If a CI-required helper such as
 `ci-local: INCOMPLETE`, and the command exits non-zero. Use
 `--allow-missing-tools` only when you intentionally want those missing-tool
 skips to remain advisory.
+
+### A yanked crate fails `security-audit`
+
+A yank is the author withdrawing a release, and it is not an advisory: plain
+`cargo audit` prints `Warning: yanked` and exits 0. A fresh resolution excludes a
+yanked version, but an existing `Cargo.lock` can still select it, so the lockfile
+no longer describes what a contributor who deletes it and builds gets. `security-audit`, the daily `cargo-audit.yml` run and
+`scripts/ci-local.sh` therefore run `cargo audit --deny yanked`, which fails and
+names the crate. To reproduce it and fix it:
+
+```sh
+cargo audit --deny yanked        # needs the network: it asks the crates.io index
+cargo update -p <crate>          # moves that one lockfile entry to a release that is not yanked
+```
+
+If `cargo update -p` wants to move a second package, the yank is not a one-line
+fix: say so in the pull request instead of bumping both.
+
+`scripts/check_audit_denies_yanked.sh` runs in `docs-and-hygiene` and in
+`scripts/ci-local.sh`. It fails when any `cargo audit` command in a workflow or in
+`ci-local.sh` lacks `--deny yanked` or carries `--no-yanked`, when one of `ci.yml`,
+`cargo-audit.yml` or `ci-local.sh` holds no call at all, and when the job or step
+that runs the audit in a workflow is skipped by an `if` or set to
+`continue-on-error`. It also requires a `security-audit` job in `ci.yml` that runs
+the audit. It reads the files and needs no network; it cannot see whether
+`security-audit` is a required check on `main`, which is a branch-protection
+setting. `tests/release/audit-denies-yanked.test.sh` covers it.
 
 ### Use `cargo nextest`, not `cargo test`
 
