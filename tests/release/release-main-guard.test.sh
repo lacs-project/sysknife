@@ -56,6 +56,14 @@ for where, block in (
         if key in block:
             sys.exit(f"release main guard: {where} must not set {key!r}")
 
+# Every preflight step must block the release if it fails.
+for step in steps:
+    if "continue-on-error" in step:
+        sys.exit(
+            f"release main guard: preflight step {step.get('name')!r} "
+            "must not set 'continue-on-error'"
+        )
+
 # Run the ancestry step itself: a tagged commit added to main after checkout
 # must pass (the step has to fetch), and a commit off main must be refused
 # with an error naming it.
