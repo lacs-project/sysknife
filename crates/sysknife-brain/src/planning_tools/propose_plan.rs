@@ -389,6 +389,9 @@ reports live interface state"),
     // ── Ubuntu / reboot ───────────────────────────────────────────────────────
     ("CheckPendingReboot",
      "check whether a reboot is pending (/var/run/reboot-required) — no params; Ubuntu only; read-only"),
+    // ── Ubuntu / needrestart ──────────────────────────────────────────────────
+    ("NeedrestartList",
+     "list services, containers and user sessions running outdated binaries, plus the kernel status, from needrestart in list-only batch mode; restarts nothing — no params; Ubuntu only; read-only; fails with \"needrestart is not installed\" when the package is absent, and refuses a needrestart older than the patched version for the Ubuntu release"),
     // ── Cross-distro / resolvectl (systemd-resolved) ──────────────────────────
     ("ResolvectlStatus",
      "show DNS resolution status for all network interfaces (resolvectl status) — no params; cross-distro (any systemd-resolved host); read-only"),

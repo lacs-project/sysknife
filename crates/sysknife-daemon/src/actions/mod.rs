@@ -21,6 +21,7 @@ pub mod logging;
 pub mod lvm;
 pub mod mounts;
 pub mod multipass;
+pub mod needrestart;
 pub mod netplan;
 pub mod network;
 pub mod package_repos;
@@ -195,6 +196,7 @@ pub fn catalogue() -> Vec<(&'static str, Vec<ActionSpec>)> {
         ("System info", system_info::specs()),
         ("Containers", containers::specs()),
         ("Reboot", reboot::specs()),
+        ("needrestart", needrestart::specs()),
         ("AppArmor", apparmor::specs()),
         ("cloud-init", cloudinit::specs()),
         ("fail2ban", fail2ban::specs()),
