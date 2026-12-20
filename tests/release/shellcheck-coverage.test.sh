@@ -95,13 +95,23 @@ for event in ("push", "pull_request"):
         if f"{root}/**" not in paths:
             problems.append(f"{event}.paths lacks {root}/**")
 
+if "defaults" in doc:
+    problems.append("workflow sets defaults:")
+
 job = (doc.get("jobs") or {}).get("scripts-lint") or {}
 if not job:
     problems.append("job scripts-lint is missing")
-for key in ("if", "continue-on-error"):
+for key in ("if", "continue-on-error", "defaults"):
     if key in job:
         problems.append(f"job scripts-lint sets {key}:")
 
+expected_run = [
+    'file_list="$(mktemp)"',
+    "trap 'rm -f \"$file_list\"' EXIT",
+    SCAN,
+    "mapfile -d '' files <\"$file_list\"",
+    LINT,
+]
 linting = []
 for step in job.get("steps") or []:
     lines = [line.strip() for line in str(step.get("run") or "").splitlines()]
@@ -113,6 +123,8 @@ for step in linting:
     for key in ("if", "continue-on-error", "shell"):
         if key in step:
             problems.append(f"ShellCheck step sets {key}:")
+    if str(step.get("run") or "").splitlines() != expected_run:
+        problems.append("ShellCheck step run does not match expected lines")
 
 for problem in problems:
     print(problem)
@@ -139,6 +151,30 @@ sed 's/shellcheck --severity=warning "\${files\[@\]}"$/& || true/' .github/workf
 cmp -s .github/workflows/e2e.yml "$tmp/e2e-swallowed.yml" && fail 'self-check mutation did not change e2e.yml'
 if check_e2e "$tmp/e2e-swallowed.yml" >/dev/null; then
     fail 'e2e.yml check accepted a ShellCheck step ending in || true'
+fi
+
+e2e_failures=()
+assert_e2e_rejects() {
+    local mutated="$tmp/e2e-$1.yml" sed_expr="$2" desc="$3" out=""
+    if ! sed "$sed_expr" .github/workflows/e2e.yml >"$mutated"; then
+        e2e_failures+=("self-check mutation failed for $desc")
+    elif cmp -s .github/workflows/e2e.yml "$mutated"; then
+        e2e_failures+=("self-check mutation did not change e2e.yml for $desc")
+    elif out="$(check_e2e "$mutated")"; then
+        e2e_failures+=("e2e.yml check accepted $desc")
+    elif [[ -z "$out" || "$out" == "cannot read "* ]]; then
+        e2e_failures+=("self-check produced invalid YAML for $desc: ${out//$'\n'/; }")
+    fi
+}
+
+assert_e2e_rejects workflow-defaults $'s/^jobs:$/defaults:\\\n  run:\\\n    shell: true {0}\\\n&/' 'workflow-level defaults'
+assert_e2e_rejects job-defaults $'s/^  scripts-lint:$/&\\\n    defaults:\\\n      run:\\\n        shell: true {0}/' 'job-level defaults on scripts-lint'
+assert_e2e_rejects exit-before-lint $'s/^          mapfile -d \'\' files <"[$]file_list"$/&\\\n          exit 0/' 'a ShellCheck step exiting 0 before lint'
+assert_e2e_rejects step-shell $'s/^      - name: ShellCheck maintained scripts$/&\\\n        shell: true {0}/' 'a ShellCheck step setting shell:'
+
+if ((${#e2e_failures[@]} > 0)); then
+    printf -v e2e_summary '; %s' "${e2e_failures[@]}"
+    fail "${e2e_summary#; }"
 fi
 
 if scripts/shellcheck-files.sh "$tmp/missing-root" >"$tmp/out" 2>"$tmp/err"; then
