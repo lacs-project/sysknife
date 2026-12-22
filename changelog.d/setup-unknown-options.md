@@ -1,0 +1,3 @@
+Fixed
+
+- **`sysknife-setup` exits 2 on an option it does not know, before it changes anything.** ({pr}) A misspelled flag was ignored, so `sysknife-setup --uninstall --purge --dryrun` deleted the audit database instead of previewing, and `--claude --no-prompts --daemon-mode=skip --frobnicate` ran the whole wizard. The command now names the unknown arguments and exits 2, as `--help` documents. `--purge` and `--dry-run` without `--uninstall` exit 2 too, because the wizard has no dry run (closes [#957](https://github.com/lacs-project/sysknife/issues/957)). Thanks to [@lschiaffino](https://github.com/lschiaffino).
