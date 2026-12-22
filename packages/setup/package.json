@@ -26,6 +26,7 @@
     "mcp-launcher.js",
     "node-preflight.js",
     "providers.js",
+    "target-names.js",
     "sysknife-setup.js",
     "uninstall.js"
   ],
