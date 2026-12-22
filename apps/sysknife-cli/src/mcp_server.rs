@@ -766,12 +766,27 @@ impl SysknifeMcpServer {
         }
     }
 
-    /// Resolve and persist a plan's steps, declaring the server's mode. Used
-    /// by the socket tests to exercise the plan boundary without the HTTP/JSON
-    /// frame.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Resolve and persist a plan's steps, declaring the server's mode.
     async fn enrich(&self, output: &mut PlanOutput, client: &DaemonClient) -> Result<(), String> {
         enrich_with_commands(output, client, self.unattended.as_ref()).await
+    }
+
+    /// The `sysknife_plan` tool body, minus the HTTP/JSON frame: the brain's
+    /// serialised `Value` through `from_value`, command enrichment (calling
+    /// `self.enrich`, so the server's mode declaration stays on the production
+    /// path), then attribution — all on one client.
+    async fn plan_and_attribute(
+        &self,
+        value: serde_json::Value,
+        client: DaemonClient,
+    ) -> Result<PlanOutput, String> {
+        let mut output: PlanOutput = serde_json::from_value(value)
+            .map_err(|e| format!("output deserialization error: {e}"))?;
+        self.enrich(&mut output, &client).await?;
+        // One extra probe: name the host this plan belongs to (#621). A
+        // transaction id is only valid on the daemon that minted it.
+        attribute_host_to_output(&client, &mut output).await;
+        Ok(output)
     }
 
     /// The text of the `sysknife://about` resource.
@@ -847,7 +862,8 @@ fn unattended_execute_route(ceiling: &'static str) -> ToolRoute<SysknifeMcpServe
             Box::pin(async move {
                 let input: UnattendedExecuteInput = serde_json::from_value(arguments)
                     .map_err(|e| tool_error(format!("invalid sysknife_execute arguments: {e}")))?;
-                let output = execute_steps_inner(input.steps, mode)
+                let client = DaemonClient::new(resolve_socket_target());
+                let output = execute_and_attribute(client, input.steps, mode)
                     .await
                     .map_err(tool_error)?;
                 let screened = sanitised(output).map_err(tool_error)?;
@@ -1011,7 +1027,8 @@ impl SysknifeMcpServer {
     ) -> Result<Json<PlanOutput>, ErrorData> {
         let value = plan_intent_inner(&intent).await.map_err(tool_error)?;
         let client = DaemonClient::new(resolve_socket_target());
-        let output = plan_and_attribute(value, client, self.unattended.as_ref())
+        let output = self
+            .plan_and_attribute(value, client)
             .await
             .map_err(tool_error)?;
         Ok(Json(sanitised(output).map_err(tool_error)?))
@@ -1295,14 +1312,6 @@ async fn enrich_with_commands(
 // sysknife_execute helper
 // ---------------------------------------------------------------------------
 
-async fn execute_steps_inner(
-    steps: Vec<StepRequest>,
-    unattended: Option<UnattendedMcp>,
-) -> Result<ExecuteOutput, String> {
-    let client = DaemonClient::new(resolve_socket_target());
-    execute_steps_with_client(client, steps, unattended).await
-}
-
 /// Refuse the whole call, before anything runs, when a step has no receipt and
 /// the server may not approve it.
 ///
@@ -1397,24 +1406,6 @@ async fn execute_and_attribute(
     unattended: Option<UnattendedMcp>,
 ) -> Result<ExecuteOutput, String> {
     let mut output = execute_steps_with_client(client.clone(), steps, unattended).await?;
-    attribute_host_to_output(&client, &mut output).await;
-    Ok(output)
-}
-
-/// The `sysknife_plan` tool body, minus the HTTP/JSON frame: the brain's
-/// serialised `Value` through `from_value`, command enrichment, then
-/// attribution — all on one client. Tests call this helper directly, so
-/// deleting its attribution line turns the plan-side host assertion red.
-async fn plan_and_attribute(
-    value: serde_json::Value,
-    client: DaemonClient,
-    unattended: Option<&UnattendedMcp>,
-) -> Result<PlanOutput, String> {
-    let mut output: PlanOutput =
-        serde_json::from_value(value).map_err(|e| format!("output deserialization error: {e}"))?;
-    enrich_with_commands(&mut output, &client, unattended).await?;
-    // One extra probe: name the host this plan belongs to (#621). A
-    // transaction id is only valid on the daemon that minted it.
     attribute_host_to_output(&client, &mut output).await;
     Ok(output)
 }
@@ -3519,7 +3510,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // P4 — MCP <-> daemon IPC integration against a fake daemon.
     //
-    // Drives the real MCP tool functions (history_inner, execute_steps_inner)
+    // Drives the real MCP tool functions (history_with_client, execute_and_attribute)
     // over a real Unix socket + the production FramedStream, against a stub
     // daemon that speaks the daemon wire protocol. This exercises the actual
     // request/response shapes end to end (catching wire drift) and, crucially,
@@ -3851,7 +3842,8 @@ mod tests {
         )
         .expect("valid plan");
         let serialised = serde_json::to_value(&plan).expect("serialise brain plan");
-        let plan_output = plan_and_attribute(serialised, client(), None)
+        let plan_output = SysknifeMcpServer::for_distro(None)
+            .plan_and_attribute(serialised, client())
             .await
             .expect("plan over the socket");
         assert_eq!(
@@ -4280,6 +4272,16 @@ mod unattended_tests {
                             "request_id": req["request_id"],
                             "approval_receipt": format!("minted-for-{tx}"),
                         }),
+                        Some("query_state") => serde_json::json!({
+                            "type": "state_response",
+                            "request_id": req["request_id"],
+                            "state": {
+                                "host_name": "web01", "deployment": "",
+                                "services": [], "flatpaks": [], "toolboxes": [],
+                                "layered_packages": [], "containers": [],
+                                "users": []
+                            }
+                        }),
                         Some("execute") => serde_json::json!({
                             "type": "job_completed",
                             "result": {
@@ -4657,10 +4659,16 @@ mod unattended_tests {
             params: planned.params.clone(),
             approval_receipt: None,
         };
-        let out = execute_steps_with_client(daemon.client(), vec![step], server.unattended.clone())
+        let out = execute_and_attribute(daemon.client(), vec![step], server.unattended.clone())
             .await
             .expect("the server approves what it planned");
         assert_eq!(out.steps[0].status, "succeeded");
+        assert_eq!(
+            out.host.as_ref().map(|h| h.name.as_str()),
+            Some("web01"),
+            "the unattended execute result must name the host that answered"
+        );
+        assert!(out.warnings.is_empty());
     }
 
     /// `sysknife_query_history` lists queued transactions to anyone, and one
