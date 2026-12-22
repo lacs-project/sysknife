@@ -9,6 +9,8 @@
   "overrides": {
     "basic-ftp": "6.2.4",
     "katex": "0.19.1",
-    "re2js": "2.8.8"
+    "re2js": "2.8.8",
+    "css-what": "8.1.0",
+    "parse5": "8.1.1"
   }
 }
