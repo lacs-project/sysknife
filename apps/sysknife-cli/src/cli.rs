@@ -4,6 +4,7 @@
 //! - [`Cli`] — top-level struct carrying all global flags
 //! - [`Command`] — named subcommands; [`Command::Intent`] catches free-form words
 //! - [`HistoryArgs`] — arguments specific to `sysknife history`
+//! - [`JobStatusArg`] — `history --status` value-enum mirroring `JobState`
 //! - [`MaxRiskArg`] — `--max-risk` value-enum bridging to `approval::MaxRisk`
 //!
 //! Free-form intents work because `Command::Intent` uses `external_subcommand`:
@@ -14,6 +15,8 @@
 use std::ffi::OsString;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use sysknife_types::JobState;
 
 use crate::approval::MaxRisk;
 
@@ -241,9 +244,9 @@ pub struct AuditCheckpointArgs {
 /// Arguments for `sysknife history`.
 #[derive(Args, Debug, Clone)]
 pub struct HistoryArgs {
-    /// Filter by job status (succeeded, failed, canceled, …).
+    /// Filter by job status.
     #[arg(long, value_name = "STATUS")]
-    pub status: Option<String>,
+    pub status: Option<JobStatusArg>,
 
     /// Filter by action name.
     #[arg(long, value_name = "ACTION")]
@@ -256,6 +259,36 @@ pub struct HistoryArgs {
     /// Maximum number of entries to return.
     #[arg(long, default_value = "20", value_name = "N")]
     pub limit: u32,
+}
+
+/// Clap value-enum for `history --status`.
+///
+/// Mirrors [`JobState`] and uses its wire names, so a bad value stops at the
+/// parser instead of coming back as a daemon error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum JobStatusArg {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Canceled,
+    RolledBack,
+    NeedsReboot,
+}
+
+impl From<JobStatusArg> for JobState {
+    fn from(arg: JobStatusArg) -> JobState {
+        match arg {
+            JobStatusArg::Queued => JobState::Queued,
+            JobStatusArg::Running => JobState::Running,
+            JobStatusArg::Succeeded => JobState::Succeeded,
+            JobStatusArg::Failed => JobState::Failed,
+            JobStatusArg::Canceled => JobState::Canceled,
+            JobStatusArg::RolledBack => JobState::RolledBack,
+            JobStatusArg::NeedsReboot => JobState::NeedsReboot,
+        }
+    }
 }
 
 /// Clap value-enum for `--max-risk`.
@@ -477,6 +510,31 @@ mod tests {
     }
 
     #[test]
+    fn job_status_arg_matches_job_state() {
+        // No wildcard: a new `JobState` does not compile here until the CLI
+        // accepts it too.
+        fn arg_for(state: JobState) -> JobStatusArg {
+            match state {
+                JobState::Queued => JobStatusArg::Queued,
+                JobState::Running => JobStatusArg::Running,
+                JobState::Succeeded => JobStatusArg::Succeeded,
+                JobState::Failed => JobStatusArg::Failed,
+                JobState::Canceled => JobStatusArg::Canceled,
+                JobState::RolledBack => JobStatusArg::RolledBack,
+                JobState::NeedsReboot => JobStatusArg::NeedsReboot,
+            }
+        }
+
+        for arg in JobStatusArg::value_variants() {
+            let state = JobState::from(*arg);
+            assert_eq!(arg_for(state), *arg);
+
+            let cli_name = arg.to_possible_value().unwrap().get_name().to_owned();
+            assert_eq!(serde_json::to_value(state).unwrap(), cli_name);
+        }
+    }
+
+    #[test]
     fn max_risk_arg_converts_to_max_risk() {
         assert_eq!(MaxRisk::from(MaxRiskArg::Low), MaxRisk::Low);
         assert_eq!(MaxRisk::from(MaxRiskArg::Medium), MaxRisk::Medium);
@@ -599,7 +657,7 @@ mod tests {
         match cli.command {
             Some(Command::History(args)) => {
                 assert_eq!(args.limit, 5);
-                assert_eq!(args.status.as_deref(), Some("succeeded"));
+                assert_eq!(args.status, Some(JobStatusArg::Succeeded));
                 assert_eq!(args.action.as_deref(), Some("InstallPackages"));
                 assert_eq!(args.since.as_deref(), Some("2026-01-01T00:00:00Z"));
             }
@@ -667,7 +725,7 @@ mod tests {
                 .unwrap();
         match cli.command {
             Some(Command::History(args)) => {
-                assert_eq!(args.status.as_deref(), Some("failed"));
+                assert_eq!(args.status, Some(JobStatusArg::Failed));
                 assert_eq!(args.limit, 10);
                 assert!(args.action.is_none());
                 assert!(args.since.is_none());

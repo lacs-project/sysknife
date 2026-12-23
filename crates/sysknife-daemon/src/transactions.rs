@@ -1238,7 +1238,7 @@ impl TransactionStore {
             // surface, not be silently treated as version 0. "no such table" is
             // SQLITE_ERROR (primary code 1); a missing file never reaches here
             // because the read-only open already failed.
-            Err(rusqlite::Error::SqliteFailure(err, _)) if err.extended_code == 1 => 0,
+            Err(rusqlite::Error::SqliteFailure(err, _)) if err.extended_code.get() == 1 => 0,
             Err(e) => return Err(e.into()),
         };
         let latest = SQLITE_MIGRATIONS.last().map_or(0, |m| m.version);
@@ -2993,6 +2993,34 @@ mod tests {
                     if msg.contains("newer than this binary supports")
             ),
             "expected a newer-schema invariant error, got {result:?}"
+        );
+    }
+
+    /// A database without `schema_migrations` (empty, or written before the
+    /// audit schema) is the one SQLite error a read-only open treats as benign.
+    #[test]
+    fn open_read_only_accepts_a_database_without_schema_migrations() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("tx.db");
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("CREATE TABLE unrelated (id INTEGER)")
+            .unwrap();
+
+        TransactionStore::open_read_only(&db_path).expect("a missing table is benign");
+    }
+
+    /// Every other SQLite error must surface instead of reading as version 0.
+    #[test]
+    fn open_read_only_surfaces_a_file_that_is_not_a_database() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("tx.db");
+        std::fs::write(&db_path, [b'x'; 4096]).unwrap();
+
+        let result = TransactionStore::open_read_only(&db_path);
+        assert!(
+            matches!(result, Err(TransactionStoreError::Sqlite(_))),
+            "expected a SQLite error, got {result:?}"
         );
     }
 

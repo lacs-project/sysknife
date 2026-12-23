@@ -194,6 +194,21 @@ fn doctor_missing_provider_key_still_reports_json() {
 }
 
 #[test]
+fn history_rejects_unknown_status_before_opening_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    cli()
+        .env("SYSKNIFE_SOCKET", fake_socket(&dir))
+        .arg("history")
+        .arg("--status")
+        .arg("Succeeded")
+        .assert()
+        // clap's usage error, as for a bad `--max-risk`. Code 4 would mean the
+        // value got as far as the daemon connection.
+        .code(2)
+        .stderr(predicate::str::contains("--status").and(predicate::str::contains("succeeded")));
+}
+
+#[test]
 fn history_rejects_unparseable_since_timestamp() {
     let dir = tempfile::tempdir().unwrap();
     cli()

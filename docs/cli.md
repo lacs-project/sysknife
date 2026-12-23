@@ -216,7 +216,7 @@ sysknife history --status succeeded --limit 5 --since 2026-04-10T00:00:00Z
 | Flag | Default | Description |
 |---|---|---|
 | `--limit N` | `20` | Maximum entries to return |
-| `--status STATUS` | — | Filter by job status (`succeeded`, `failed`, `canceled`, …) |
+| `--status STATUS` | — | Filter by job status: `queued`, `running`, `succeeded`, `failed`, `canceled`, `rolled_back` or `needs_reboot`. Any other value exits with `2`. |
 | `--action ACTION` | — | Filter by action name (e.g. `InstallPackages`) |
 | `--since DATETIME` | — | Only entries after this ISO-8601 date or UTC-qualified datetime |
 

@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "24"
 
@@ -173,6 +173,12 @@ jobs:
       - name: Check scheduled Cargo audit workflow
         run: bash tests/release/cargo-audit-schedule.test.sh
 
+      - name: Check the audit denies yanked crates everywhere it runs
+        run: bash scripts/check_audit_denies_yanked.sh
+
+      - name: Test the yanked-crate guard
+        run: bash tests/release/audit-denies-yanked.test.sh
+
       - name: Check every timeout-capable workflow job has a timeout
         run: bash tests/release/workflow-timeouts.test.sh
 
@@ -214,6 +220,9 @@ jobs:
 
       - name: Check fail2ban-ban builds a fixed argv
         run: bash tests/release/fail2ban-ban.test.sh
+
+      - name: Check sshd-option-edit verifies the effective value
+        run: bash tests/release/sshd-option-edit.test.sh
 
       - name: Check helper screens refuse a trailing newline
         run: bash tests/release/helper-anchoring.test.sh
@@ -358,7 +367,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "24"
 
@@ -401,7 +410,7 @@ jobs:
             patchelf
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (branch)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # stable (branch)
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -431,7 +440,7 @@ jobs:
         run: cargo doc --no-deps --workspace --locked
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c  # v2.91.3
         with:
           tool: cargo-nextest
 
@@ -471,7 +480,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable (branch)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # stable (branch)
         with:
           toolchain: stable
 
@@ -499,7 +508,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c  # v2.91.3
         with:
           tool: cargo-audit
 
@@ -515,7 +524,13 @@ jobs:
         # The accepted unmaintained/unsound advisories (all GUI-transitive) are
         # catalogued in docs/security/audit-advisories.md; those are warnings,
         # which cargo-audit reports without failing.
-        run: cargo audit
+        #
+        # A yanked crate in Cargo.lock is a warning too, and --deny yanked makes
+        # it a failure: a fresh resolve cannot select a yanked release, so the
+        # lockfile would no longer describe what a new contributor builds. When a
+        # yank upstream turns this red, `cargo update -p <crate>` clears it.
+        # scripts/check_audit_denies_yanked.sh fails if a call loses the flag.
+        run: cargo audit --deny yanked
 
   dependency-review:
     if: github.event_name == 'pull_request'
