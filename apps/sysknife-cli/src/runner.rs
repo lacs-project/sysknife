@@ -946,7 +946,7 @@ mod approve_tests {
 
 pub(crate) fn build_history_params(
     limit: u32,
-    status: Option<&str>,
+    status: Option<JobState>,
     action: Option<&str>,
     since: Option<&str>,
 ) -> Value {
@@ -1194,7 +1194,7 @@ pub async fn run_history(
 
     let params = build_history_params(
         args.limit,
-        args.status.as_deref(),
+        args.status.map(JobState::from),
         args.action.as_deref(),
         since.as_deref(),
     );
@@ -6013,7 +6013,7 @@ mod tests {
     fn build_history_params_all_fields() {
         let p = build_history_params(
             5,
-            Some("succeeded"),
+            Some(JobState::Succeeded),
             Some("InstallPackages"),
             Some("2026-01-15T10:30:00Z"),
         );
@@ -6026,7 +6026,7 @@ mod tests {
 
     #[test]
     fn build_history_params_status_only() {
-        let p = build_history_params(10, Some("failed"), None, None);
+        let p = build_history_params(10, Some(JobState::Failed), None, None);
         assert_eq!(p["limit"], json!(10));
         assert_eq!(p["status_filter"], json!("failed"));
         assert!(p.get("action_filter").is_none());
