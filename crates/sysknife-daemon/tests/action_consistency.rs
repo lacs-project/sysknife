@@ -339,6 +339,9 @@ const UBUNTU_TOOLS: &[&str] = &[
     "add-apt-repository",
     "do-release-upgrade",
     "canonical-livepatch",
+    // Debian packages needrestart too, but its batch output was only checked
+    // on Ubuntu 22.04 and 24.04 (#681).
+    "needrestart",
 ];
 const UBUNTU_PATHS: &[&str] = &["/var/run/reboot-required"];
 
