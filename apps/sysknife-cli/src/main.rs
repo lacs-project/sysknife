@@ -10,6 +10,7 @@ mod mcp_unattended;
 mod operator_text;
 mod render;
 mod runner;
+mod terminal;
 mod unattended;
 
 use clap::Parser;
