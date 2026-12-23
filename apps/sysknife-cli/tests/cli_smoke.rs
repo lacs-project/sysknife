@@ -609,6 +609,29 @@ fn a_blank_intent_returns_the_planning_failure_exit_code() {
         .stdout(predicate::str::is_empty());
 }
 
+#[test]
+fn a_flag_after_the_intent_is_a_usage_error_before_planning() {
+    let dir = tempfile::tempdir().unwrap();
+    cli()
+        .env_clear()
+        .env("SYSKNIFE_SOCKET", fake_socket(&dir))
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("XDG_DATA_HOME", dir.path())
+        .env("HOME", dir.path())
+        .env("SYSKNIFE_LLM_PROVIDER", "ollama")
+        .env("SYSKNIFE_LLM_MODEL", "test-model")
+        // Nothing listens on port 9, so a run that gets to planning exits 3.
+        .env("SYSKNIFE_OLLAMA_URL", "http://127.0.0.1:9")
+        .args(["--yes", "check disk usage", "--dry-run"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "'--dry-run' is a flag of sysknife",
+        ))
+        .stderr(predicate::str::contains("planning").not())
+        .stdout(predicate::str::is_empty());
+}
+
 /// A listening TCP socket completes the local provider's connection but never
 /// returns an HTTP response. No real provider or daemon can be contacted.
 #[test]
