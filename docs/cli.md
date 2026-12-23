@@ -209,7 +209,12 @@ sysknife history --status failed
 sysknife history --action InstallPackages
 sysknife history --since 2026-04-01T00:00:00Z
 sysknife history --status succeeded --limit 5 --since 2026-04-10T00:00:00Z
+sysknife --json history | jq -r '.[].transaction_id'
 ```
+
+The table shortens each transaction ID to 8 characters. With `--json` the output
+is one array, `[]` when nothing matches. Each entry has the full `transaction_id`,
+`action_name`, `risk_level`, `status`, `summary` and `created_at`.
 
 **Flags:**
 
@@ -472,10 +477,10 @@ the command:
   free-form intents and the REPL. `approve` always requires human confirmation.
 - `--max-risk`, `--non-interactive` and `--dry-run` apply to intents, the REPL
   and `approve`, as described above. Read-only subcommands perform no approval.
-- `--json` controls structured output for intents, `approve`, `doctor` and
-  `audit verify`; `history` and `audit export` already emit JSON. It has no
-  effect on `audit checkpoint`, completions or `mcp-server`, which use their
-  own output formats.
+- `--json` controls structured output for intents, `approve`, `doctor`,
+  `history`, `fleet hosts` and `audit verify`; `audit export` always emits JSON.
+  It has no effect on `audit checkpoint`, completions or `mcp-server`, which
+  use their own output formats.
 - `--timeout` limits the invocation and `--log-to` tees output sent through the
   CLI logger. `audit checkpoint`, completions and the MCP server write directly
   to their output.

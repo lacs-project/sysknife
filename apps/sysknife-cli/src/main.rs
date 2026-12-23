@@ -274,7 +274,9 @@ async fn dispatch(
         Some(Command::Doctor) => runner::run_doctor(socket, cli.json, log).await,
 
         // --- sysknife history [flags] ---
-        Some(Command::History(args)) => runner::run_history(args.clone(), socket, log).await,
+        Some(Command::History(args)) => {
+            runner::run_history(args.clone(), socket, cli.json, log).await
+        }
 
         // --- sysknife approve <transaction-id> ---
         Some(Command::Approve {

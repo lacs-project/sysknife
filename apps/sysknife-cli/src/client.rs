@@ -712,7 +712,8 @@ impl DaemonClient {
         }
     }
 
-    /// Structured audit-log history for the MCP `sysknife_history` tool.
+    /// Structured audit-log history for the MCP `sysknife_history` tool and
+    /// `sysknife --json history`.
     ///
     /// Sends a `query_history` request and returns typed rows (with
     /// `created_at` and `risk_level`) instead of the human-formatted
