@@ -44,6 +44,7 @@ const { installDaemonService, parseDaemonMode } = require('./install-daemon.js')
 const { mergeMcpServers }        = require('./mcp-config.js');
 const { uniqueTargetNames }      = require('./target-names.js');
 const { CLAUDE_HOOKS }            = require('./claude-hooks.js');
+const { argsError }               = require('./setup-args.js');
 
 // ---------------------------------------------------------------------------
 // Terminal helpers
@@ -368,6 +369,14 @@ function serverToToml(key, server) {
 // eight sysknife-brain providers are offered; the flow below is data-driven off
 // these maps, so no per-provider branching is needed.
 const { PROVIDERS, MODEL_DEFAULTS, API_KEY_VARS, defaultProvider } = require('./providers.js');
+
+// Before anything reads a flag: an argument this file does not know would
+// otherwise be ignored, and `--uninstall --purge --dryrun` purged for real.
+const ARGS_ERROR = argsError(process.argv.slice(2));
+if (ARGS_ERROR) {
+  console.error(ARGS_ERROR);
+  process.exit(2);
+}
 
 const ARG_SET = new Set(process.argv.slice(2));
 const WANT_CLAUDE     = ARG_SET.has('--claude');
