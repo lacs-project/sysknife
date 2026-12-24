@@ -12,6 +12,37 @@ Releases before `0.2.5` predate the public launch; their notes live in the
 
 ## [Unreleased]
 
+## [0.33.0] — 2026-12-23
+
+### Added
+
+- **`sysknife doctor` prints the daemon's audit-key fingerprint, and `SYSKNIFE_DAEMON_KEY` pins it.** ([#914](https://github.com/lacs-project/sysknife/pull/914)) `doctor` gained an `audit key` line holding the SHA-256 fingerprint of the daemon's Ed25519 audit public key, and `sysknife_doctor` reports the same value as `audit_key_fingerprint`. Setting the fingerprint in `SYSKNIFE_DAEMON_KEY` (or `[daemon] daemon_key`) makes every command that talks to the daemon or reads an audit key refuse one that holds a different key. A daemon that reports no fingerprint at all — an older build — fails a pinned run rather than passing it, so the pin can never silently succeed against a daemon it cannot identify. This also closes the `audit verify --pubkey` gap: the auditor can now check the `.pub` file they copied against the pin with no daemon reachable. Closes [#619](https://github.com/lacs-project/sysknife/issues/619).
+- **`NeedrestartList` shows which services need a restart, without restarting
+  them.** ([#926](https://github.com/lacs-project/sysknife/pull/926)) A read-only, low-risk Ubuntu action that runs
+  `needrestart -b -r l` and lists the services, containers and user sessions
+  running outdated binaries, plus the kernel status. A host without the
+  needrestart package gets "needrestart is not installed" rather than an empty
+  list, and a needrestart older than the release's patched version (22.04:
+  3.5-5ubuntu2.6, 24.04: 3.6-7ubuntu4.6) is refused before anything runs as
+  root. It needs a new literal sudoers grant,
+  `/usr/sbin/needrestart -b -r l`. Closes
+  [#681](https://github.com/lacs-project/sysknife/issues/681). Thanks to
+  [@jseiden12](https://github.com/jseiden12).
+
+### Changed
+
+- **The daemon and CLI bundle SQLite 3.55.0.** ([#962](https://github.com/lacs-project/sysknife/pull/962)) `rusqlite` moves from 0.43 to 0.44, which ships SQLite 3.55.0 in place of 3.54.1. The audit store schema does not change.
+
+### Fixed
+
+- **The setup wizard writes one `.mcp.json` server per VM even when several VMs share a name.** ([#925](https://github.com/lacs-project/sysknife/pull/925)) With three targets named `vm1`, or `vm1`, `vm1-2`, `vm1`, the renaming gave two targets `vm1-2`, so one `sysknife-vm1-2` entry replaced the other and a VM was missing from `.mcp.json` and `.cursor/mcp.json`. Names you type are now kept, and each later duplicate gets the first free `<name>-N` (closes [#921](https://github.com/lacs-project/sysknife/issues/921)). Thanks to [@mrigankad](https://github.com/mrigankad).
+- **The sshd option helper checks the effective value.** ([#930](https://github.com/lacs-project/sysknife/pull/930)) It runs
+  `sshd -T` after writing the drop-in and rolls the change back with a non-zero
+  exit, naming the file that won, when an earlier drop-in overrides the option
+  (closes [#559](https://github.com/lacs-project/sysknife/issues/559)).
+- **`sysknife-setup` exits 2 on an option it does not know, before it changes anything.** ([#963](https://github.com/lacs-project/sysknife/pull/963)) A misspelled flag was ignored, so `sysknife-setup --uninstall --purge --dryrun` deleted the audit database instead of previewing, and `--claude --no-prompts --daemon-mode=skip --frobnicate` ran the whole wizard. The command now names the unknown arguments and exits 2, as `--help` documents. `--purge` and `--dry-run` without `--uninstall` exit 2 too, because the wizard has no dry run (closes [#957](https://github.com/lacs-project/sysknife/issues/957)). Thanks to [@lschiaffino](https://github.com/lschiaffino).
+- **`sysknife history --status` rejects an unknown status with exit code 2 and lists the valid ones.** ([#964](https://github.com/lacs-project/sysknife/pull/964)) A typo such as `--status Succeeded` used to reach the daemon and come back as a raw JSON error with exit code 4, which read like a broken daemon. `history --help` now lists the values as well (closes [#960](https://github.com/lacs-project/sysknife/issues/960)). Thanks to [@SurendarPandiyan](https://github.com/SurendarPandiyan).
+
 ## [0.32.1] — 2026-12-06
 
 ### Changed

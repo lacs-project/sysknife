@@ -187,6 +187,30 @@ Sources consulted:
   unknown with the missing path or unit. The action does not run a dry-run or
   take the apt lock.
 
+### NeedrestartList — List what needs a restart, without restarting it
+
+- **Canonical**: `sudo needrestart -b -r l` (batch mode, list-only restart
+  mode). Both flags are in the usage text of needrestart 3.5 (22.04) and 3.6
+  (24.04), and batch mode never restarts anything.
+- **SysKnife argv**: `sudo /usr/sbin/needrestart -b -r l`, authorised by a
+  literal sudoers grant with no wildcard. Root is needed: as the `sysknife`
+  user needrestart only inspects that user's own processes.
+- **Status**: ✅ implemented as a Low-risk Observer action.
+- **Notes**: Reports the services (`NEEDRESTART-SVC`), containers
+  (`NEEDRESTART-CONT`) and user sessions (`NEEDRESTART-SESS`) running outdated
+  binaries, the kernel status (`NEEDRESTART-KCUR`, `-KEXP`, `-KSTA`) and, on
+  bare metal, the microcode status. Lines it does not know are shown, not
+  dropped. A host without the needrestart package gets "needrestart is not
+  installed", never an empty list. Before running anything as root the daemon
+  reads the installed version with `dpkg-query` and refuses one older than the
+  release's patched version (22.04: 3.5-5ubuntu2.6, 24.04: 3.6-7ubuntu4.6, for
+  CVE-2026-124757 and the earlier USN-7117-1 fixes), an unreadable version, or
+  a release with no known minimum (26.04 included, until its needrestart 3.11
+  output is checked). Output over 256 KiB is refused rather than truncated. A
+  malformed batch record fails the action. The apt actions run with
+  `NEEDRESTART_MODE=a`, so on 24.04 the apt hook restarts these services by
+  itself; this action is the way to see the list first.
+
 ### ConfigureUnattendedUpgrades — Enable or disable automatic security updates
 
 - **Canonical**: no single canonical CLI — SysKnife ships a helper script

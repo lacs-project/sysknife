@@ -120,6 +120,17 @@ sysknife ALL=(root) NOPASSWD: /usr/bin/resolvectl dns *
 # Fixed read-only nftables probes; the reporter itself has NO sudo grant.
 sysknife ALL=(root) NOPASSWD: /usr/sbin/nft list ruleset
 sysknife ALL=(root) NOPASSWD: /usr/sbin/nft -j list ruleset
+# NeedrestartList (#681): needrestart in batch, list-only mode. Run as the
+# sysknife user it inspects only that user's processes and skips the service,
+# container and kernel checks, so it needs root to answer the question. The
+# argv is literal with no wildcard, so no other option (`-r a` restarts
+# services) can ride on this grant, and sudo's env_reset drops any
+# NEEDRESTART_MODE from the caller. The apt hook already runs needrestart as
+# root after every package change on these hosts. The daemon refuses to use
+# this grant for a needrestart older than the release's patched version (see
+# MINIMUM_PATCHED_VERSIONS in actions/needrestart.rs); that check does not bind
+# anyone already running as the sysknife user.
+sysknife ALL=(root) NOPASSWD: /usr/sbin/needrestart -b -r l
 
 # nmcli — ConfigureWifi (`nmcli device wifi connect <ssid> [password <pw>]`) on
 # Ubuntu Desktop, where NetworkManager owns the interfaces rather than netplan.
