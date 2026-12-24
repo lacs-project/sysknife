@@ -622,6 +622,8 @@ Clap returns `2` for malformed command-line arguments, such as an invalid
 `2` and reports `operation timed out after Ns`; it applies to the whole command
 and can expire during planning, execution, or another subcommand. Inspect the
 diagnostic to distinguish these cases: exit `2` alone does not mean an action ran.
+In the REPL the limit covers the whole session, including the time it waits for a
+line.
 The timeout diagnostic does not identify which phase timed out. A CLI timeout
 stops waiting; it does not guarantee cancellation of work already submitted to
 the daemon.

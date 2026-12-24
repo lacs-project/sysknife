@@ -2908,9 +2908,11 @@ fn step_completion_verdict(
 ///
 /// History persists across sessions in `~/.local/share/sysknife/history`.
 ///
-/// `tokio::task::block_in_place` parks the current worker thread during each
-/// blocking `readline()` call so other tasks on the multi-thread runtime can
-/// run freely.  rustyline does not need to be `Send` with this approach.
+/// Each blocking `readline()` runs on the blocking pool, so this future stays
+/// pollable and `--timeout` can end it at the prompt. The read itself cannot be
+/// cancelled: its thread lasts until `main` exits the process, which does not
+/// wait for it. [`TerminalGuard`](crate::terminal::TerminalGuard) restores the
+/// terminal in that case, because the editor never gets to.
 pub async fn run_repl(opts: &RunOpts, log: &Logger) -> Result<(), CliError> {
     use rustyline::{error::ReadlineError, DefaultEditor};
 
@@ -2944,9 +2946,16 @@ pub async fn run_repl(opts: &RunOpts, log: &Logger) -> Result<(), CliError> {
     let mut first_failure: Option<i32> = None;
 
     loop {
-        // Block the worker thread only during the blocking readline call.
-        // Other tokio threads continue executing tasks unaffected.
-        let readline_result = tokio::task::block_in_place(|| rl.readline("sysknife> "));
+        let terminal = crate::terminal::TerminalGuard::new();
+        let readline_result;
+        (rl, readline_result) = tokio::task::spawn_blocking(move || {
+            let result = rl.readline("sysknife> ");
+            (rl, result)
+        })
+        .await
+        .map_err(|e| CliError::ExecutionFailed(format!("readline: {e}")))?;
+        // The editor returned, so it has restored the terminal itself.
+        terminal.disarm();
 
         match readline_result {
             Ok(line) => {
