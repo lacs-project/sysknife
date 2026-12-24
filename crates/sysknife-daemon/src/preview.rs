@@ -222,6 +222,7 @@ fn preview_profile(action_name: &str) -> PreviewProfile {
         | "UnattendedUpgradesStatus"
         | "GrubGetKargs"
         | "CheckPendingReboot"
+        | "NeedrestartList"
         | "ResolvectlStatus"
         | "AppArmorStatus"
         | "CloudInitStatus"
