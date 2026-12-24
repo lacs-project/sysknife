@@ -2324,13 +2324,28 @@ async fn execute_buffered_spec(
                     .map(|_| buf)
             });
 
+            let readers = [stdout_task.abort_handle(), stderr_task.abort_handle()];
+
+            // The pipes are read before the child is waited for, and under the
+            // same deadline (#928): a descendant left in the group can hold a
+            // pipe open after the child exits, and reading after the wait let it
+            // outlast the deadline. The child is not reaped yet, so
+            // `kill_and_reap` still has its pid, which is the group id.
+            // `timeout` rather than `Instant::now() + timeout`: it adds with
+            // checked arithmetic, so a huge `SYSKNIFE_ACTION_TIMEOUT_SECS` means
+            // no practical deadline instead of a panic with the child running.
             let timeout = timeout.unwrap_or_else(action_timeout);
-            let status = match tokio::time::timeout(timeout, child.wait()).await {
-                Ok(Ok(status)) => status,
+            let collected = tokio::time::timeout(timeout, async {
+                let pipes = (stdout_task.await, stderr_task.await);
+                (pipes, child.wait().await)
+            })
+            .await;
+            let ((stdout, stderr), status) = match collected {
+                Ok((pipes, Ok(status))) => (pipes, status),
                 // Same rule as the streaming path: a `wait` that fails leaves a
                 // privileged child in an unknown state, so stop the group before
                 // reporting the failure upward.
-                Ok(Err(err)) => {
+                Ok((_, Err(err))) => {
                     return Err(kill_and_reap(
                         &mut child,
                         program,
@@ -2341,6 +2356,7 @@ async fn execute_buffered_spec(
                     .await)
                 }
                 Err(_) => {
+                    readers.iter().for_each(tokio::task::AbortHandle::abort);
                     return Err(kill_and_reap(
                         &mut child,
                         program,
@@ -2348,13 +2364,13 @@ async fn execute_buffered_spec(
                         StopCause::Timeout,
                         timeout,
                     )
-                    .await)
+                    .await);
                 }
             };
             let join =
                 |e| ExecutorError::Io(io::Error::other(format!("reader task panicked: {e}")));
-            let stdout = stdout_task.await.map_err(join)??;
-            let stderr = stderr_task.await.map_err(join)??;
+            let stdout = stdout.map_err(join)??;
+            let stderr = stderr.map_err(join)??;
 
             let mut output = ExecutionOutput {
                 stdout: String::from_utf8_lossy(&stdout).into_owned(),
