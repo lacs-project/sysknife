@@ -5,6 +5,8 @@
 </p>
 
 <h1 align="center">SysKnife</h1>
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-lacs-project-sysknife-d9bf207a/badge.svg)](https://www.tensorblock.co/mcp/servers/github-lacs-project-sysknife-d9bf207a)
+
 
 <p align="center">
   <em>The Linux sysadmin MCP server. Plan. Approve. Audit.</em>
