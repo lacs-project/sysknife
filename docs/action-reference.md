@@ -42,6 +42,7 @@ Every row is derived from the live code: the command from each action's `ActionS
 | Action | Command | Risk | Distro | Rb | Ro | Description |
 |---|---|---|---|---|---|---|
 | `GetDiskUsage` | `df -h --output=source,fstype,size,used,avail,pcent,target --exclude-type=composefs --exclude-type=tmpfs --exclude-type=devtmpfs --exclude-type=efivarfs` | Low | All | – | – | show disk space usage for all mounted filesystems (df -h) — no params |
+| `GetDirSize` | dirsize `/tmp` | Low | All | – | – | size a directory tree (native walk, no du) — params: path\* (absolute), max_depth (report subdirectories down to this depth, default 1), top_n (list at most N largest, default 20), exclude (glob patterns, e.g. 'target' or '\*.log'); returns each subdirectory's byte size and entry count ordered largest-first plus the tree total; never follows symlinks, stays inside the resolved path; read-only |
 
 ## Flatpak
 
@@ -407,4 +408,4 @@ Every row is derived from the live code: the command from each action's `ActionS
 
 ---
 
-_195 actions have an `ActionSpec` and are tabled above. The full catalogue (`KNOWN_ACTION_NAMES`) also includes `ListJobHistory`, which the dispatcher handles before the executor, for **196** total._
+_196 actions have an `ActionSpec` and are tabled above. The full catalogue (`KNOWN_ACTION_NAMES`) also includes `ListJobHistory`, which the dispatcher handles before the executor, for **197** total._

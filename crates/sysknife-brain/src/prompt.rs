@@ -418,7 +418,7 @@ const CROSS_DISTRO_RISK_TABLES: &str = r#"
 
 {STATE_ACTION_ENTRY}CollectDiagnostics,
 ListServices, ListFailedUnits, GetServiceLogs, GetServiceStatus, ListTimers,
-GetNetworkStatus, GetDiskUsage, GetDateTime, ListProcesses, GetMemoryInfo,
+GetNetworkStatus, GetDiskUsage, GetDirSize, GetDateTime, ListProcesses, GetMemoryInfo,
 GetAuthorizedKeys, ListContainers, GetContainerInfo,
 ListUsers, ListGroups, ListJobHistory,
 ResolvectlStatus,

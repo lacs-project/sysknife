@@ -161,6 +161,8 @@ this is runtime status, NOT the saved configuration; on Ubuntu the saved config 
     // Filesystem / processes / memory
     ("GetDiskUsage",
      "show disk space usage for all mounted filesystems (df -h) — no params"),
+    ("GetDirSize",
+     "size a directory tree (native walk, no du) — params: path* (absolute), max_depth (report subdirectories down to this depth, default 1), top_n (list at most N largest, default 20), exclude (glob patterns, e.g. 'target' or '*.log'); returns each subdirectory's byte size and entry count ordered largest-first plus the tree total; never follows symlinks, stays inside the resolved path; read-only"),
     ("ListProcesses",
      "list running processes with CPU and memory usage — no params"),
     ("SignalProcess",

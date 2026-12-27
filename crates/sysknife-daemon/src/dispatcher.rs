@@ -2336,6 +2336,7 @@ async fn handle_describe(
         ActionMechanism::FileWrite { path, .. } => format!("write {path}"),
         ActionMechanism::FilePatch { path, .. } => format!("patch {path}"),
         ActionMechanism::FileDelete { path } => format!("rm {path}"),
+        ActionMechanism::DirSize { path, .. } => format!("dirsize {path}"),
     };
 
     let risk_level = format!("{:?}", spec.risk_level).to_lowercase();

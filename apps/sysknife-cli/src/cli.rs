@@ -151,6 +151,10 @@ pub enum Command {
     /// Query past SysKnife execution history.
     History(HistoryArgs),
 
+    /// Size a directory tree: per-subdirectory bytes + entry count, largest
+    /// first, plus the total. Direct read-only query — no planner, no approval.
+    GetDirSize(GetDirSizeArgs),
+
     /// Approve one daemon-persisted preview and print its one-time receipt.
     Approve {
         /// Transaction ID returned by `sysknife_plan`.
@@ -311,6 +315,28 @@ pub struct HistoryArgs {
     /// Maximum number of entries to return.
     #[arg(long, default_value = "20", value_name = "N")]
     pub limit: u32,
+}
+
+/// Arguments for `sysknife get-dir-size`.
+#[derive(Args, Debug, Clone)]
+pub struct GetDirSizeArgs {
+    /// Directory tree to size. The daemon resolves it once and never leaves it;
+    /// symlinks inside are counted, never followed.
+    pub path: std::path::PathBuf,
+
+    /// List subdirectories down to this depth (1 = immediate children only);
+    /// sizes always cover each listed directory's full subtree.
+    #[arg(long, default_value = "1", value_name = "N")]
+    pub max_depth: u32,
+
+    /// List at most this many of the largest subdirectories.
+    #[arg(long, default_value = "20", value_name = "N")]
+    pub top_n: u32,
+
+    /// Glob pattern to exclude (repeatable). Matches an entry's file name or
+    /// its path relative to the target; a matching directory is pruned whole.
+    #[arg(long, value_name = "GLOB")]
+    pub exclude: Vec<String>,
 }
 
 /// Clap value-enum for `history --status`.
@@ -534,6 +560,47 @@ mod tests {
         let cli = Cli::try_parse_from(["sysknife", "check", "disk", "usage"]).unwrap();
         let intent = cli.command.as_ref().unwrap().intent_string().unwrap();
         assert_eq!(intent, "check disk usage");
+    }
+
+    /// `get-dir-size` is a named subcommand, so it wins over the intent
+    /// catch-all and carries its typed flags.
+    #[test]
+    fn get_dir_size_parses_path_flags_and_defaults() {
+        let cli = Cli::try_parse_from(["sysknife", "get-dir-size", "/var/lib"]).unwrap();
+        match cli.command.unwrap() {
+            Command::GetDirSize(args) => {
+                assert_eq!(args.path, std::path::PathBuf::from("/var/lib"));
+                assert_eq!(args.max_depth, 1);
+                assert_eq!(args.top_n, 20);
+                assert!(args.exclude.is_empty());
+            }
+            other => panic!("expected GetDirSize, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sysknife",
+            "get-dir-size",
+            "/var/lib",
+            "--max-depth",
+            "3",
+            "--top-n",
+            "10",
+            "--exclude",
+            "target",
+            "--exclude=*.log",
+        ])
+        .unwrap();
+        match cli.command.unwrap() {
+            Command::GetDirSize(args) => {
+                assert_eq!(args.max_depth, 3);
+                assert_eq!(args.top_n, 10);
+                assert_eq!(
+                    args.exclude,
+                    vec!["target".to_string(), "*.log".to_string()]
+                );
+            }
+            other => panic!("expected GetDirSize, got {other:?}"),
+        }
     }
 
     #[test]

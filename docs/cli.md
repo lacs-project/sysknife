@@ -227,6 +227,38 @@ is one array, `[]` when nothing matches. Each entry has the full `transaction_id
 
 ---
 
+### `sysknife get-dir-size <path>`
+
+Size one directory tree: per-subdirectory byte size and entry count, largest
+first, plus the tree total. A direct read-only query — the intent planner is
+not involved, and the run needs no approval.
+
+```sh
+sysknife get-dir-size /home
+sysknife get-dir-size /var/lib --max-depth 2 --top-n 10
+sysknife get-dir-size ~/.cache --exclude 'target' --exclude '*.log'
+sysknife --json get-dir-size /home | jq '.total_bytes'
+```
+
+The default view prints one line per subdirectory (path, human-readable size,
+entry count) after a total header. With `--json` the daemon's report passes
+through untouched: `{path, max_depth, top_n, total_bytes, total_entries,
+subdirectories: [{path, bytes, entries}...], truncated, errors}`.
+
+**Flags:**
+
+| Flag | Default | Description |
+|---|---|---|
+| `--max-depth N` | `1` | List subdirectories down to this depth (1 = immediate children); sizes always cover each listed directory's full subtree |
+| `--top-n N` | `20` | List at most this many of the largest subdirectories |
+| `--exclude GLOB` | — | Repeatable glob; matches an entry's file name or its path relative to the target, and a matching directory is pruned whole |
+
+The walk never follows symlinks and never leaves the resolved path, so a
+link pointing outside the tree is counted as one entry of the link's own size
+and its target is never read.
+
+---
+
 ### `sysknife approve`
 
 Issue a one-time receipt for a transaction returned by the MCP

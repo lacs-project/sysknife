@@ -681,6 +681,7 @@ const MCP_READ_ONLY_ACTIONS: &[&str] = &[
     "GetLayeredPackages",
     "GetPendingUpdates",
     "GetDiskUsage",
+    "GetDirSize",
     "SearchFlatpakApps",
     "ListFlatpakRemotes",
     "ListInstalledFlatpaks",
@@ -3245,8 +3246,8 @@ mod tests {
             classified, observer_actions,
             "every Observer-callable action must be explicitly classified as read-only or mutating"
         );
-        assert_eq!(observer_actions.len(), 69);
-        assert_eq!(read_only.len(), 68);
+        assert_eq!(observer_actions.len(), 70);
+        assert_eq!(read_only.len(), 69);
         assert_eq!(mutating, BTreeSet::from(["AptUpdate"]));
     }
 

@@ -145,6 +145,7 @@ pub const KNOWN_ACTION_NAMES: &[&str] = &[
     "SetDnsServers",
     "ConfigureFirewall",
     "GetDiskUsage",
+    "GetDirSize",
     "ListProcesses",
     "SignalProcess",
     "GetMemoryInfo",

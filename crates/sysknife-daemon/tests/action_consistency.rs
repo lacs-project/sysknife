@@ -362,7 +362,8 @@ fn mechanism_text(spec: &ActionSpec) -> String {
         sysknife_daemon::actions::ActionMechanism::FileScan { path }
         | sysknife_daemon::actions::ActionMechanism::FileWrite { path, .. }
         | sysknife_daemon::actions::ActionMechanism::FilePatch { path, .. }
-        | sysknife_daemon::actions::ActionMechanism::FileDelete { path } => path.clone(),
+        | sysknife_daemon::actions::ActionMechanism::FileDelete { path }
+        | sysknife_daemon::actions::ActionMechanism::DirSize { path, .. } => path.clone(),
     }
 }
 

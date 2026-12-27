@@ -78,6 +78,9 @@ fn command(m: &ActionMechanism) -> String {
         ActionMechanism::FileWrite { path, .. } => format!("write {}", code_cell(path)),
         ActionMechanism::FilePatch { path, .. } => format!("patch {}", code_cell(path)),
         ActionMechanism::FileDelete { path } => format!("delete {}", code_cell(path)),
+        // The sample spec carries the default /tmp root; the mechanism is a
+        // native walk, so the reference names it like the dispatcher does.
+        ActionMechanism::DirSize { path, .. } => format!("dirsize {}", code_cell(path)),
     }
 }
 

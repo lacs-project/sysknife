@@ -72,6 +72,16 @@ pub enum ActionMechanism {
     FileDelete {
         path: String,
     },
+    /// One read-only native walk of a directory tree: per-subdirectory byte
+    /// size + entry count, bounded and ordered by the daemon itself. The walk
+    /// never follows symlinks and never leaves the resolved root, so the
+    /// mechanism cannot be pointed outside the tree the params named.
+    DirSize {
+        path: String,
+        max_depth: u32,
+        top_n: u32,
+        exclude: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -298,4 +308,18 @@ pub(crate) fn file_scan_mechanism(path: impl Into<String>) -> ActionMechanism {
 
 pub(crate) fn file_delete_mechanism(path: impl Into<String>) -> ActionMechanism {
     ActionMechanism::FileDelete { path: path.into() }
+}
+
+pub(crate) fn dir_size_mechanism(
+    path: impl Into<String>,
+    max_depth: u32,
+    top_n: u32,
+    exclude: Vec<String>,
+) -> ActionMechanism {
+    ActionMechanism::DirSize {
+        path: path.into(),
+        max_depth,
+        top_n,
+        exclude,
+    }
 }
