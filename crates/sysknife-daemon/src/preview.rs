@@ -179,6 +179,7 @@ fn preview_profile(action_name: &str) -> PreviewProfile {
         | "GetContainerInfo"
         | "GetLayeredPackages"
         | "GetDiskUsage"
+        | "GetDirSize"
         | "ListProcesses"
         | "GetMemoryInfo"
         | "GetNetworkStatus"

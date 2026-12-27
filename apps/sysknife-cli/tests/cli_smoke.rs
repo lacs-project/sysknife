@@ -110,11 +110,25 @@ fn help_lists_every_top_level_subcommand() {
         .success()
         .stdout(predicate::str::contains("doctor"))
         .stdout(predicate::str::contains("history"))
+        .stdout(predicate::str::contains("get-dir-size"))
         .stdout(predicate::str::contains("audit"))
         .stdout(predicate::str::contains("mcp-server"))
         .stdout(predicate::str::contains("completions"))
         .stdout(predicate::str::contains("daemon work may continue"));
     drop(output);
+}
+
+#[test]
+fn get_dir_size_json_failure_goes_to_stdout_not_stderr() {
+    // Same contract as `doctor --json`: with `--json` the machine-readable
+    // failure envelope belongs on stdout so automation can parse it.
+    let dir = tempfile::tempdir().unwrap();
+    cli()
+        .env("SYSKNIFE_SOCKET", fake_socket(&dir))
+        .args(["--json", "get-dir-size", "/tmp"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("\"ok\":false"));
 }
 
 #[test]

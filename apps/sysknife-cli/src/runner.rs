@@ -35,7 +35,7 @@ use sysknife_types::{
 use sysknife_brain::state_client::StateClient as _;
 
 use crate::approval::{ApprovalDecision, ApprovalPolicy, MaxRisk};
-use crate::cli::{AuditExportArgs, AuditVerifyArgs, Cli, HistoryArgs};
+use crate::cli::{AuditExportArgs, AuditVerifyArgs, Cli, GetDirSizeArgs, HistoryArgs};
 use crate::client::{DaemonClient, SocketTarget};
 use crate::error::CliError;
 use crate::render::Omissions;
@@ -1227,6 +1227,111 @@ pub async fn run_history(
 
     log.println(&output);
     Ok(())
+}
+
+/// `sysknife get-dir-size <path>` — direct read-only query, no planner.
+///
+/// The daemon returns the sizing report as JSON. `--json` passes it through
+/// untouched for automation; the default view renders a largest-first table.
+pub async fn run_get_dir_size(
+    args: GetDirSizeArgs,
+    socket: SocketTarget,
+    json: bool,
+    log: &Logger,
+) -> Result<(), CliError> {
+    let params = serde_json::json!({
+        "path": args.path.to_string_lossy(),
+        "max_depth": args.max_depth,
+        "top_n": args.top_n,
+        "exclude": args.exclude,
+    });
+
+    let client = DaemonClient::new(socket);
+    let output = tokio::task::spawn_blocking(move || {
+        client
+            .query_action("GetDirSize", &params)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| CliError::ConfigOrDaemon(format!("join: {e}")))?
+    .map_err(CliError::ConfigOrDaemon);
+    let output = match output {
+        Ok(output) => output,
+        Err(e) if json => {
+            // Same contract as `doctor --json`: with `--json` the
+            // machine-readable failure envelope belongs on stdout, because
+            // that is what automation parses.
+            let out = json!({ "ok": false, "action": "GetDirSize", "error": e.to_string() });
+            log.println(&serde_json::to_string(&out).expect("static JSON"));
+            return Err(CliError::Exit(4));
+        }
+        Err(e) => return Err(e),
+    };
+
+    if json {
+        log.println(&output);
+        return Ok(());
+    }
+
+    let value: serde_json::Value = serde_json::from_str(&output)
+        .map_err(|e| CliError::ConfigOrDaemon(format!("malformed daemon report: {e}")))?;
+    log.println(&format!(
+        "{} — total {}, {} entries{}",
+        value["path"].as_str().unwrap_or("?"),
+        format_bytes(value["total_bytes"].as_u64().unwrap_or(0)),
+        value["total_entries"].as_u64().unwrap_or(0),
+        if value["truncated"].as_bool().unwrap_or(false) {
+            " (truncated walk)"
+        } else {
+            ""
+        },
+    ));
+    if let Some(subdirectories) = value["subdirectories"].as_array() {
+        let width = subdirectories
+            .iter()
+            .map(|e| e["path"].as_str().unwrap_or("").len())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        for entry in subdirectories {
+            log.println(&format!(
+                "  {:>width$}  {:>10}  {:>7} entries",
+                entry["path"].as_str().unwrap_or("?"),
+                format_bytes(entry["bytes"].as_u64().unwrap_or(0)),
+                entry["entries"].as_u64().unwrap_or(0),
+                width = width
+            ));
+        }
+    }
+    if let Some(errors) = value["errors"].as_array() {
+        for error in errors {
+            log.println(&format!(
+                "  ! {}",
+                error.as_str().unwrap_or("unreadable entry")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Human-readable byte size, one decimal below 10 of the largest unit.
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * KIB;
+    const GIB: f64 = 1024.0 * MIB;
+    const TIB: f64 = 1024.0 * GIB;
+    let bytes = bytes as f64;
+    if bytes >= TIB {
+        format!("{:.1$} TiB", bytes / TIB, (bytes / TIB < 10.0) as usize)
+    } else if bytes >= GIB {
+        format!("{:.1$} GiB", bytes / GIB, (bytes / GIB < 10.0) as usize)
+    } else if bytes >= MIB {
+        format!("{:.1$} MiB", bytes / MIB, (bytes / MIB < 10.0) as usize)
+    } else if bytes >= KIB {
+        format!("{:.1$} KiB", bytes / KIB, (bytes / KIB < 10.0) as usize)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 // ---------------------------------------------------------------------------

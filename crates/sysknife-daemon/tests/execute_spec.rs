@@ -302,6 +302,70 @@ async fn file_scan_propagates_io_error_for_missing_directory() {
     );
 }
 
+// ── DirSize ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn dir_size_walks_the_tree_and_emits_a_json_report() {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("big")).unwrap();
+    std::fs::write(dir.path().join("big/file"), vec![0u8; 2000]).unwrap();
+    std::fs::write(dir.path().join("small"), vec![0u8; 10]).unwrap();
+
+    let out = execute_spec(&spec(ActionMechanism::DirSize {
+        path: dir.path().to_string_lossy().into_owned(),
+        max_depth: 1,
+        top_n: 20,
+        exclude: Vec::new(),
+    }))
+    .await
+    .unwrap();
+
+    assert_eq!(out.exit_code, 0);
+    let value: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(value["total_entries"], 3); // big(+file), small
+    let subs = value["subdirectories"].as_array().unwrap();
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0]["path"], "big");
+    assert!(subs[0]["bytes"].as_u64().unwrap() >= 2000);
+}
+
+#[tokio::test]
+async fn dir_size_never_follows_a_symlink_out_of_the_tree() {
+    let dir = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    std::fs::write(outside.path().join("huge"), vec![0u8; 500_000]).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("huge"), dir.path().join("escape")).unwrap();
+
+    let out = execute_spec(&spec(ActionMechanism::DirSize {
+        path: dir.path().to_string_lossy().into_owned(),
+        max_depth: 1,
+        top_n: 20,
+        exclude: Vec::new(),
+    }))
+    .await
+    .unwrap();
+
+    let value: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert!(
+        value["total_bytes"].as_u64().unwrap() < 500_000,
+        "the symlink target must not be measured"
+    );
+    assert_eq!(value["total_entries"], 1); // the link; the root is the container
+}
+
+#[tokio::test]
+async fn dir_size_propagates_io_error_for_missing_root() {
+    let result = execute_spec(&spec(ActionMechanism::DirSize {
+        path: "/nonexistent/path/sysknife-test-xyz".to_string(),
+        max_depth: 1,
+        top_n: 20,
+        exclude: Vec::new(),
+    }))
+    .await;
+
+    assert!(result.is_err(), "DirSize on a missing root must return Err");
+}
+
 // ── Command ───────────────────────────────────────────────────────────────────
 
 #[tokio::test]

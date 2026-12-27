@@ -147,6 +147,7 @@ pub(crate) fn pin_requirement(command: Option<&Command>) -> PinRequirement {
         // One `query_state` round trip, then compare.
         Some(Command::Doctor) => PinRequirement::DaemonProbe,
         Some(Command::History(_)) => PinRequirement::DaemonProbe,
+        Some(Command::GetDirSize(_)) => PinRequirement::DaemonProbe,
         Some(Command::Approve { .. }) => PinRequirement::DaemonProbe,
         Some(Command::McpServer) => PinRequirement::DaemonProbe,
         Some(Command::Intent(_)) => PinRequirement::DaemonProbe,
@@ -276,6 +277,11 @@ async fn dispatch(
             runner::run_history(args.clone(), socket, cli.json, log).await
         }
 
+        // --- sysknife get-dir-size <path> ---
+        Some(Command::GetDirSize(args)) => {
+            runner::run_get_dir_size(args.clone(), socket, cli.json, log).await
+        }
+
         // --- sysknife approve <transaction-id> ---
         Some(Command::Approve {
             transaction_id,
@@ -369,6 +375,15 @@ mod pin_requirement_tests {
                     action: None,
                     since: None,
                     limit: 20,
+                })),
+                PinRequirement::DaemonProbe,
+            ),
+            (
+                Some(Command::GetDirSize(crate::cli::GetDirSizeArgs {
+                    path: "/tmp".into(),
+                    max_depth: 1,
+                    top_n: 20,
+                    exclude: Vec::new(),
                 })),
                 PinRequirement::DaemonProbe,
             ),

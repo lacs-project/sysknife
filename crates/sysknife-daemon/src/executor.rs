@@ -807,6 +807,7 @@ fn allowed_action_params(action_name: &str) -> Option<&'static [&'static str]> {
         "SetLocale" => &["locale"],
         "SetNtp" | "ConfigureUnattendedUpgrades" => &["enabled"],
         "SignalProcess" => &["pid", "signal"],
+        "GetDirSize" => &["path", "max_depth", "top_n", "exclude"],
         "GetJournalLog" => &[
             "boot", "grep", "kernel", "lines", "priority", "since", "unit", "until",
         ],
@@ -1235,6 +1236,22 @@ pub fn build_action_spec(action_name: &str, params: &Value) -> Result<ActionSpec
 
         // ── Filesystem ────────────────────────────────────────────────────
         "GetDiskUsage" => Ok(filesystem::disk_usage_spec()),
+        "GetDirSize" => {
+            let path = validated_dir_size_path(require_str(params, "path")?, "path")?;
+            let max_depth = optional_u32(params, "max_depth")?.unwrap_or(1);
+            if max_depth > filesystem::MAX_DEPTH_LIMIT {
+                return Err(ExecutorError::InvalidParam("max_depth"));
+            }
+            let top_n = optional_u32(params, "top_n")?.unwrap_or(20);
+            if top_n == 0 || top_n > filesystem::TOP_N_LIMIT {
+                return Err(ExecutorError::InvalidParam("top_n"));
+            }
+            let exclude = str_array_or_empty(params, "exclude")?;
+            for pattern in &exclude {
+                validated_exclude_pattern(pattern, "exclude")?;
+            }
+            Ok(filesystem::dir_size_spec(&path, max_depth, top_n, exclude))
+        }
 
         // ── Processes ────────────────────────────────────────────────────
         "ListProcesses" => Ok(processes::list_processes_spec()),
@@ -2401,6 +2418,31 @@ async fn execute_buffered_spec(
                 exit_code: 0,
             })
         }
+        ActionMechanism::DirSize {
+            path,
+            max_depth,
+            top_n,
+            exclude,
+        } => {
+            // The walk is synchronous, CPU- and IO-bound work on the shared
+            // filesystem, so it runs off the async runtime like the audit
+            // store does; the runtime must stay responsive either way.
+            let path = path.clone();
+            let exclude = exclude.clone();
+            let (max_depth, top_n) = (*max_depth, *top_n);
+            let stdout = tokio::task::spawn_blocking(move || {
+                crate::actions::filesystem::dir_size_stdout(&path, max_depth, top_n, &exclude)
+            })
+            .await
+            .map_err(|e| {
+                ExecutorError::Io(io::Error::other(format!("dir-size walk panicked: {e}")))
+            })??;
+            Ok(ExecutionOutput {
+                stdout,
+                stderr: String::new(),
+                exit_code: 0,
+            })
+        }
         ActionMechanism::FileWrite { path, content } => {
             if let Some(parent) = std::path::Path::new(path).parent() {
                 tokio::fs::create_dir_all(parent).await?;
@@ -2770,6 +2812,47 @@ fn optional_str_array(
             .map(Some),
         _ => Err(ExecutorError::InvalidParam(key)),
     }
+}
+
+/// Read an optional `u32` param; an absent or null key yields `None`.
+fn optional_u32(params: &Value, key: &'static str) -> Result<Option<u32>, ExecutorError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_u64().ok_or(ExecutorError::InvalidParam(key))?;
+            u32::try_from(n)
+                .map(Some)
+                .map_err(|_| ExecutorError::InvalidParam(key))
+        }
+    }
+}
+
+/// Validate a `GetDirSize` root path: absolute (the daemon resolves it in its
+/// own process, so a relative path would silently depend on its cwd), bounded
+/// length, and no NUL or control characters. No shell is involved, so every
+/// other byte — spaces, quotes, globs — is inert text.
+fn validated_dir_size_path(path: &str, key: &'static str) -> Result<String, ExecutorError> {
+    if path.is_empty()
+        || path.len() > filesystem::DIR_SIZE_PATH_MAX
+        || !std::path::Path::new(path).is_absolute()
+        || path.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(ExecutorError::InvalidParam(key));
+    }
+    Ok(path.to_string())
+}
+
+/// Validate a `GetDirSize` exclude glob: non-empty, bounded, no control
+/// characters. The pattern is matched by the walk's own matcher, never by a
+/// shell, so glob metacharacters are data, not code.
+fn validated_exclude_pattern(pattern: &str, key: &'static str) -> Result<String, ExecutorError> {
+    if pattern.is_empty()
+        || pattern.len() > 256
+        || pattern.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(ExecutorError::InvalidParam(key));
+    }
+    Ok(pattern.to_string())
 }
 
 /// The kernel arguments `SetKernelArguments` and `GrubSetKargs` may add, in the
@@ -3492,6 +3575,7 @@ mod tests {
                 "SetLocale" => json!({"locale": "en_US.UTF-8"}),
                 "SetNtp" | "ConfigureUnattendedUpgrades" => json!({"enabled": true}),
                 "SignalProcess" => json!({"pid": 42, "signal": "TERM"}),
+                "GetDirSize" => json!({"path": "/tmp"}),
                 "GetJournalLog" => {
                     json!({"unit": "nginx.service", "priority": "warning", "since": "yesterday", "until": "now", "grep": "error", "lines": 10, "boot": true, "kernel": false})
                 }
@@ -3615,6 +3699,75 @@ mod tests {
         assert_eq!(spec.action_name, "GetDateTime");
         assert_eq!(spec.risk_level, RiskLevel::Low);
         assert!(!spec.reboot_required);
+    }
+
+    /// `GetDirSize` renders its validated params into the mechanism: defaults
+    /// for depth/top_n when absent, exact values when present.
+    #[test]
+    fn build_spec_get_dir_size_defaults_and_mechanism() {
+        let spec = build_action_spec("GetDirSize", &json!({ "path": "/tmp" })).unwrap();
+        assert_eq!(spec.action_name, "GetDirSize");
+        assert_eq!(spec.risk_level, RiskLevel::Low);
+        assert_eq!(
+            spec.mechanism,
+            ActionMechanism::DirSize {
+                path: "/tmp".into(),
+                max_depth: 1,
+                top_n: 20,
+                exclude: Vec::new(),
+            }
+        );
+
+        let spec = build_action_spec(
+            "GetDirSize",
+            &json!({
+                "path": "/var/lib",
+                "max_depth": 3,
+                "top_n": 5,
+                "exclude": ["target", "*.log"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            spec.mechanism,
+            ActionMechanism::DirSize {
+                path: "/var/lib".into(),
+                max_depth: 3,
+                top_n: 5,
+                exclude: vec!["target".to_string(), "*.log".to_string()],
+            }
+        );
+    }
+
+    /// A relative root would resolve against the daemon's cwd, so it is
+    /// refused instead of silently measured.
+    #[test]
+    fn build_spec_get_dir_size_rejects_relative_path() {
+        let err = build_action_spec("GetDirSize", &json!({ "path": "relative/dir" })).unwrap_err();
+        assert!(matches!(err, ExecutorError::InvalidParam("path")));
+    }
+
+    #[test]
+    fn build_spec_get_dir_size_rejects_out_of_range_and_unknown_params() {
+        // max_depth above the mechanism's bound.
+        let err = build_action_spec("GetDirSize", &json!({ "path": "/tmp", "max_depth": 65 }))
+            .unwrap_err();
+        assert!(matches!(err, ExecutorError::InvalidParam("max_depth")));
+        // top_n 0 lists nothing and is refused.
+        let err =
+            build_action_spec("GetDirSize", &json!({ "path": "/tmp", "top_n": 0 })).unwrap_err();
+        assert!(matches!(err, ExecutorError::InvalidParam("top_n")));
+        // Misspelled keys fail loudly even though every other key is optional.
+        let err =
+            build_action_spec("GetDirSize", &json!({ "path": "/tmp", "depth": 2 })).unwrap_err();
+        assert!(matches!(
+            err,
+            ExecutorError::InvalidParam("unknown parameter")
+        ));
+        // Empty exclude pattern is a typo, not a filter.
+        let err = build_action_spec("GetDirSize", &json!({ "path": "/tmp", "exclude": [""] }))
+            .unwrap_err();
+        assert!(matches!(err, ExecutorError::InvalidParam("exclude")));
     }
 
     #[test]
