@@ -1,7 +1,8 @@
 ---
 # Release workflow for SysKnife.
 #
-# Triggered by pushing a version tag (v*.*.*).
+# Triggered by pushing a version tag (v*.*.*), or by release-cut.yml, which
+# creates the tag and then dispatches this workflow on it.
 # Builds sysknife and sysknife-daemon for Linux x86_64 and aarch64,
 # then creates a GitHub release with the binaries as assets.
 #
@@ -17,6 +18,15 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  # A tag pushed with GITHUB_TOKEN starts no workflow, so release-cut.yml
+  # dispatches this one. Not a reusable-workflow call: npm trusted publishing
+  # checks the name of the workflow that was started.
+  workflow_dispatch:
+    inputs:
+      requested_by:
+        description: Who gets the post-release checklist (defaults to you)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -50,6 +60,15 @@ jobs:
             exit 1
           fi
 
+      # workflow_dispatch accepts any ref. A branch, even one named like a
+      # version, must never be published.
+      - name: Require a version tag ref
+        run: |
+          if [[ ! "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release.yml publishes vMAJOR.MINOR.PATCH tags only, not $GITHUB_REF"
+            exit 1
+          fi
+
       - name: Require successful CI on tagged commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -62,10 +81,14 @@ jobs:
           node-version: '24'
 
       - name: Validate tag and package versions
-        run: bash scripts/check_release_versions.sh "${{ github.ref_name }}"
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: bash scripts/check_release_versions.sh "$VERSION"
 
       - name: Check registry state for resumable publishing
-        run: bash scripts/check_registry_versions.sh "${{ github.ref_name }}"
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: bash scripts/check_registry_versions.sh "$VERSION"
 
       # The MCP Registry listing is published from server.json against the crate
       # this release uploads, so an incoherent manifest is a release-time defect.
@@ -350,6 +373,18 @@ jobs:
             "dist/sysknife-${VERSION}-linux-x86_64.intoto.jsonl" \
             "dist/sysknife-${VERSION}-linux-aarch64.intoto.jsonl"
 
+      # A dispatched run publishes the reviewed CHANGELOG section. A hand-pushed
+      # tag keeps the generated notes.
+      - name: Use the CHANGELOG section as the release notes
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 scripts/release_versions.py notes "${VERSION#v}" > "$RUNNER_TEMP/release-notes.md"
+          gh release edit "$VERSION" --repo "$REPO" --notes-file "$RUNNER_TEMP/release-notes.md"
+
   publish-registry:
     name: Publish to the MCP Registry
     # After crates.io on purpose: the registry validator fetches the published
@@ -391,13 +426,14 @@ jobs:
         # advertise a version nobody can install. The issue carries the exact
         # commands and the real checksum for this tag.
         #
-        # Every interpolated value is server-controlled (the tag we pushed, the
-        # static repo path, the actor who pushed it); no user text is shelled.
+        # The tag and repo path are server-controlled. requested_by is a dispatch
+        # input, and it reaches gh only as a quoted environment value. Without it
+        # a dispatched run would assign github-actions[bot].
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
-          ACTOR: ${{ github.actor }}
+          ACTOR: ${{ inputs.requested_by || github.actor }}
         run: |
           set -euo pipefail
           binary="sysknife-${VERSION}-linux-x86_64"
