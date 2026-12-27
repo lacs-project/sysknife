@@ -77,7 +77,7 @@ use sysknife_core::action_family::action_requires_distro;
 use sysknife_core::distro::DistroId;
 use sysknife_daemon::actions::OBSERVER_MUTATING_ACTIONS;
 
-use crate::client::{DaemonClient, DescribeInfo, SocketTarget};
+use crate::client::{DaemonClient, DescribeInfo, HostIdentity, SocketTarget};
 use crate::error::CliError;
 use crate::runner::{
     audit_anchor_json, combined_verification_exit_code, empty_unanchored_chain,
@@ -85,7 +85,26 @@ use crate::runner::{
     verify_postgres, verify_sqlite, Verifier,
 };
 
-// ---------------------------------------------------------------------------
+/// MCP wire shape of the answering daemon's identity (#621). Declared here so
+/// the JsonSchema derive (for the tools/list schema) stays in this crate;
+/// `HostIdentity` in `client.rs` has no schemars dependency.
+#[derive(Debug, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
+pub struct HostIdentityOutput {
+    /// The daemon's `host_name`.
+    pub name: String,
+    /// The daemon's `machine_id_hash`, when it reports one.
+    pub machine_id_hash: Option<String>,
+}
+
+impl HostIdentityOutput {
+    fn from_identity(identity: &HostIdentity) -> Self {
+        Self {
+            name: identity.name.clone(),
+            machine_id_hash: identity.machine_id_hash.clone(),
+        }
+    }
+}
+
 // The MCP result boundary
 // ---------------------------------------------------------------------------
 //
@@ -278,6 +297,19 @@ pub struct PlanOutput {
     pub summary: String,
     /// Longer explanation of why this plan was chosen.
     pub explanation: String,
+    /// Which daemon this plan belongs to (#621). A transaction id is only
+    /// valid on the daemon that minted it; `null` when the daemon could not
+    /// be asked — do not guess.
+    pub host: Option<HostIdentityOutput>,
+    /// Top-level warnings; currently only the host-unreachable warning from
+    /// the `host: null` case.
+    ///
+    /// `default` because `plan_intent_inner` serialises the brain's `Plan`
+    /// (which has only intent/summary/explanation/steps) and the tool
+    /// deserialises it into this struct; without `default` every
+    /// `sysknife_plan` call fails before the host probe runs.
+    #[serde(default)]
+    pub warnings: Vec<String>,
     /// Ordered list of steps to execute.
     pub steps: Vec<PlanStepOutput>,
 }
@@ -377,6 +409,12 @@ pub struct ExecuteOutput {
     pub steps: Vec<StepResult>,
     /// True if any step requires a reboot to take effect.
     pub needs_reboot: bool,
+    /// Which daemon executed these steps (#621). `null` when the daemon could
+    /// not be asked — do not guess.
+    pub host: Option<HostIdentityOutput>,
+    /// Top-level warnings; currently only the host-unreachable warning from
+    /// the `host: null` case.
+    pub warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -733,6 +771,24 @@ impl SysknifeMcpServer {
         enrich_with_commands(output, client, self.unattended.as_ref()).await
     }
 
+    /// The `sysknife_plan` tool body, minus the HTTP/JSON frame: the brain's
+    /// serialised `Value` through `from_value`, command enrichment (calling
+    /// `self.enrich`, so the server's mode declaration stays on the production
+    /// path), then attribution — all on one client.
+    async fn plan_and_attribute(
+        &self,
+        value: serde_json::Value,
+        client: DaemonClient,
+    ) -> Result<PlanOutput, String> {
+        let mut output: PlanOutput = serde_json::from_value(value)
+            .map_err(|e| format!("output deserialization error: {e}"))?;
+        self.enrich(&mut output, &client).await?;
+        // One extra probe: name the host this plan belongs to (#621). A
+        // transaction id is only valid on the daemon that minted it.
+        attribute_host_to_output(&client, &mut output).await;
+        Ok(output)
+    }
+
     /// The text of the `sysknife://about` resource.
     fn discovery_body(&self) -> String {
         let approval = match &self.unattended {
@@ -806,7 +862,8 @@ fn unattended_execute_route(ceiling: &'static str) -> ToolRoute<SysknifeMcpServe
             Box::pin(async move {
                 let input: UnattendedExecuteInput = serde_json::from_value(arguments)
                     .map_err(|e| tool_error(format!("invalid sysknife_execute arguments: {e}")))?;
-                let output = execute_steps_inner(input.steps, mode)
+                let client = DaemonClient::new(resolve_socket_target());
+                let output = execute_and_attribute(client, input.steps, mode)
                     .await
                     .map_err(tool_error)?;
                 let screened = sanitised(output).map_err(tool_error)?;
@@ -969,10 +1026,9 @@ impl SysknifeMcpServer {
         Parameters(PlanInput { intent }): Parameters<PlanInput>,
     ) -> Result<Json<PlanOutput>, ErrorData> {
         let value = plan_intent_inner(&intent).await.map_err(tool_error)?;
-        let mut output: PlanOutput = serde_json::from_value(value)
-            .map_err(|e| tool_error(format!("output deserialization error: {e}")))?;
         let client = DaemonClient::new(resolve_socket_target());
-        self.enrich(&mut output, &client)
+        let output = self
+            .plan_and_attribute(value, client)
             .await
             .map_err(tool_error)?;
         Ok(Json(sanitised(output).map_err(tool_error)?))
@@ -994,7 +1050,10 @@ impl SysknifeMcpServer {
         Parameters(ExecuteInput { steps }): Parameters<ExecuteInput>,
     ) -> Result<Json<ExecuteOutput>, ErrorData> {
         let steps = steps.into_iter().map(StepRequest::from).collect();
-        let output = execute_steps_inner(steps, None).await.map_err(tool_error)?;
+        let client = DaemonClient::new(resolve_socket_target());
+        let output = execute_and_attribute(client, steps, None)
+            .await
+            .map_err(tool_error)?;
         Ok(Json(sanitised(output).map_err(tool_error)?))
     }
 
@@ -1253,14 +1312,6 @@ async fn enrich_with_commands(
 // sysknife_execute helper
 // ---------------------------------------------------------------------------
 
-async fn execute_steps_inner(
-    steps: Vec<StepRequest>,
-    unattended: Option<UnattendedMcp>,
-) -> Result<ExecuteOutput, String> {
-    let client = DaemonClient::new(resolve_socket_target());
-    execute_steps_with_client(client, steps, unattended).await
-}
-
 /// Refuse the whole call, before anything runs, when a step has no receipt and
 /// the server may not approve it.
 ///
@@ -1301,6 +1352,158 @@ async fn refuse_unapprovable_steps(
         Ok(())
     } else {
         Err(format!("nothing was executed. {}", refusals.join(" ")))
+    }
+}
+
+/// One best-effort `QueryState` probe for result attribution (#621), run on
+/// the blocking thread pool like `doctor_inner`'s daemon ping. Fills
+/// `output.host` and appends to `output.warnings` in place: `host` is `None`
+/// when the daemon could not be asked, and a warning then says so. The caller
+/// reports `host: null` — never an invented name.
+async fn attribute_host_to_output(client: &DaemonClient, output: &mut impl HostAttributable) {
+    let probe = client.clone();
+    let (host, warnings) = match tokio::task::spawn_blocking(move || probe.host_identity()).await {
+        Ok(Some(identity)) => (
+            Some(HostIdentityOutput::from_identity(&identity)),
+            Vec::new(),
+        ),
+        Ok(None) => (
+            None,
+            vec!["could not reach the daemon to identify the host; host is null".to_string()],
+        ),
+        Err(e) => (None, vec![format!("host identification join error: {e}")]),
+    };
+    output.set_host(host, warnings);
+}
+
+/// The two MCP outputs that carry host attribution (#621). One setter so
+/// [`attribute_host_to_output`] can fill either shape.
+trait HostAttributable {
+    fn set_host(&mut self, host: Option<HostIdentityOutput>, warnings: Vec<String>);
+}
+
+impl HostAttributable for PlanOutput {
+    fn set_host(&mut self, host: Option<HostIdentityOutput>, warnings: Vec<String>) {
+        self.host = host;
+        self.warnings = warnings;
+    }
+}
+
+impl HostAttributable for ExecuteOutput {
+    fn set_host(&mut self, host: Option<HostIdentityOutput>, warnings: Vec<String>) {
+        self.host = host;
+        self.warnings = warnings;
+    }
+}
+
+/// The `sysknife_execute` tool body, minus the HTTP/JSON frame: execution and
+/// attribution share one client. Tests call this helper directly with a mock
+/// daemon's client, so deleting the attribution line inside it turns the
+/// socket test's `result.host` assertion red.
+async fn execute_and_attribute(
+    client: DaemonClient,
+    steps: Vec<StepRequest>,
+    unattended: Option<UnattendedMcp>,
+) -> Result<ExecuteOutput, String> {
+    let mut output = execute_steps_with_client(client.clone(), steps, unattended).await?;
+    attribute_host_to_output(&client, &mut output).await;
+    Ok(output)
+}
+
+#[cfg(test)]
+mod host_attribution_tests {
+    use super::*;
+
+    /// The deserialise-and-attribute step the `sysknife_plan` tool performs:
+    /// a serialised brain `Plan` (four keys, no `warnings`/`host`) must land
+    /// in `PlanOutput`. This is the test that would have failed on the head
+    /// the maintainer reviewed — without `#[serde(default)]` on `warnings`,
+    /// `serde_json::from_value` refused every real plan before the probe ran.
+    #[tokio::test]
+    async fn a_real_serialised_plan_deserialises_and_carries_the_host() {
+        use sysknife_brain::action_name::ActionName;
+        use sysknife_brain::planner::{Plan, PlanStep};
+        let plan = Plan::new(
+            "show disk usage".to_string(),
+            "one step".to_string(),
+            "because".to_string(),
+            vec![PlanStep::new(
+                ActionName::parse("GetDiskUsage").unwrap(),
+                "check disk usage".to_string(),
+                sysknife_brain::planner::PlanRiskLevel::Low,
+                serde_json::json!({}),
+            )
+            .expect("valid step")],
+        )
+        .expect("valid plan");
+        let serialised = serde_json::to_value(&plan).expect("serialise brain plan");
+
+        let mut output: PlanOutput = serde_json::from_value(serialised)
+            .expect("a real brain plan must deserialise into PlanOutput");
+        assert!(
+            output.host.is_none() && output.warnings.is_empty(),
+            "an unreachable daemon leaves host null and no bogus warning here"
+        );
+
+        // Daemon unreachable: host null + a warning, never an invented name.
+        let client = DaemonClient::new(SocketTarget::Unix(std::path::PathBuf::from(
+            "/nonexistent/sysknife-host-probe.sock",
+        )));
+        attribute_host_to_output(&client, &mut output).await;
+        assert!(output.host.is_none());
+        assert_eq!(output.warnings.len(), 1);
+        assert!(output.warnings[0].contains("host is null"));
+    }
+
+    /// #621: a `host_name` carrying a control character comes back normalised.
+    #[tokio::test]
+    async fn a_control_character_host_name_comes_back_normalised() {
+        use sysknife_daemon::transport::framing::FramedStream;
+        use tokio::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("host-ctrl.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut framed = FramedStream::new(stream);
+            let raw = framed.recv().await.unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["type"].as_str(), Some("query_state"));
+            framed
+                .send(
+                    &serde_json::to_vec(&serde_json::json!({
+                        "type": "state_response",
+                        "request_id": req["request_id"],
+                        // ANSI reset + a BiDi override inside an ordinary name.
+                        "state": {
+                            "host_name": "web\u{1b}[0m\u{202e}01", "deployment": "",
+                            "services": [], "flatpaks": [], "toolboxes": [],
+                            "layered_packages": [], "containers": [], "users": []
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let client = DaemonClient::new(SocketTarget::Unix(sock));
+        let mut output = PlanOutput {
+            intent: String::new(),
+            summary: String::new(),
+            explanation: String::new(),
+            host: None,
+            warnings: Vec::new(),
+            steps: Vec::new(),
+        };
+        attribute_host_to_output(&client, &mut output).await;
+        server.abort();
+
+        // The tool returns `Json(sanitised(output))`, so normalisation happens
+        // at that boundary — mirror it here on the host name.
+        let host = output.host.expect("the mock daemon answered");
+        let cleaned = sanitised(host).expect("the host name must survive the boundary");
+        assert_eq!(cleaned.name, "web01", "control characters must be stripped");
     }
 }
 
@@ -1413,6 +1616,8 @@ async fn execute_steps_with_client(
     Ok(ExecuteOutput {
         steps: results,
         needs_reboot: plan_needs_reboot,
+        host: None,
+        warnings: Vec::new(),
     })
 }
 
@@ -2160,6 +2365,8 @@ mod boundary_tests {
             intent: "install nginx".to_string(),
             summary: "one step".to_string(),
             explanation: "because".to_string(),
+            host: None,
+            warnings: Vec::new(),
             steps: vec![PlanStepOutput {
                 action_name: "InstallPackages".to_string(),
                 summary: "install nginx".to_string(),
@@ -2192,6 +2399,8 @@ mod boundary_tests {
                 rollback_ref: Some("snapshot-1".to_string()),
             }],
             needs_reboot: false,
+            host: None,
+            warnings: Vec::new(),
         };
         poisoned_round_trip(output, "sysknife_execute");
     }
@@ -2244,6 +2453,8 @@ mod boundary_tests {
             intent: "x".to_string(),
             summary: "x".to_string(),
             explanation: "x".to_string(),
+            host: None,
+            warnings: Vec::new(),
             steps: vec![PlanStepOutput {
                 params: params.clone(),
                 ..Default::default()
@@ -2293,6 +2504,8 @@ mod boundary_tests {
             intent: "x".to_string(),
             summary: "x".to_string(),
             explanation: "x".to_string(),
+            host: None,
+            warnings: Vec::new(),
             steps: vec![PlanStepOutput {
                 proposed_change: json!({ format!("unit{PAYLOAD}"): "restart" }),
                 ..Default::default()
@@ -2981,6 +3194,8 @@ mod tests {
             intent: "set the timezone".to_string(),
             summary: "plan".to_string(),
             explanation: String::new(),
+            host: None,
+            warnings: Vec::new(),
             steps: vec![PlanStepOutput {
                 action_name: "SetTimezone".to_string(),
                 params: serde_json::json!({ "timezone": "UTC" }),
@@ -3295,7 +3510,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // P4 — MCP <-> daemon IPC integration against a fake daemon.
     //
-    // Drives the real MCP tool functions (history_inner, execute_steps_inner)
+    // Drives the real MCP tool functions (history_with_client, execute_and_attribute)
     // over a real Unix socket + the production FramedStream, against a stub
     // daemon that speaks the daemon wire protocol. This exercises the actual
     // request/response shapes end to end (catching wire drift) and, crucially,
@@ -3443,6 +3658,38 @@ mod tests {
                     let Ok(raw) = framed.recv().await else { return };
                     let req: serde_json::Value = serde_json::from_slice(&raw).unwrap();
                     let resp = match req["type"].as_str() {
+                        Some("describe") => serde_json::json!({
+                            "type": "describe_response",
+                            "request_id": req["request_id"],
+                            "command": "get-disk-usage --dry-run"
+                        }),
+                        Some("preview") => serde_json::json!({
+                            "type": "preview_response",
+                            "request_id": req["request_id"],
+                            "transaction_id": "tx-preview-1",
+                            "preview": {
+                                "action_name": req["action_name"],
+                                "summary": "read disk usage",
+                                "risk_level": "low",
+                                "current_state": {},
+                                "proposed_change": {},
+                                "expected_side_effects": [],
+                                "reboot_required": false,
+                                "rollback_available": true,
+                                "warnings": [],
+                                "request_hash": format!("{:064}", 1)
+                            }
+                        }),
+                        Some("query_state") => serde_json::json!({
+                            "type": "state_response",
+                            "request_id": req["request_id"],
+                            "state": {
+                                "host_name": "web01", "deployment": "",
+                                "services": [], "flatpaks": [], "toolboxes": [],
+                                "layered_packages": [], "containers": [],
+                                "users": []
+                            }
+                        }),
                         Some("query_history") => serde_json::json!({
                         "type": "history_response",
                         "request_id": req["request_id"],
@@ -3544,7 +3791,10 @@ mod tests {
         );
 
         // Interlock: a rejected receipt is a failed step, never a success.
-        let result = execute_steps_with_client(
+        // Runs through the same helper the `sysknife_execute` tool calls, so
+        // deleting the attribution line inside that helper turns the
+        // `result.host` assertion below red (the tool-path mutant).
+        let result = execute_and_attribute(
             client(),
             vec![StepRequest {
                 transaction_id: "tx-abc123".to_string(),
@@ -3561,6 +3811,48 @@ mod tests {
         assert!(result.steps[0].summary.contains("stale_approval"));
         assert_eq!(result.steps[0].transaction_id, "tx-abc123");
         assert!(!result.needs_reboot);
+
+        // #621: the ExecuteOutput the tool returns must carry the host that
+        // answered.
+        assert_eq!(
+            result.host.as_ref().map(|h| h.name.as_str()),
+            Some("web01"),
+            "the execute result must name the host that answered"
+        );
+        assert!(result.warnings.is_empty());
+
+        // #621, plan side: the same helper the `sysknife_plan` tool calls,
+        // fed a real serialised brain `Plan` against this mock daemon. The
+        // helper needs describe/preview/query_state arms; deleting the
+        // attribution line inside plan_and_attribute turns the host
+        // assertion below red (maintainer mutant P).
+        use sysknife_brain::action_name::ActionName;
+        use sysknife_brain::planner::{Plan, PlanStep};
+        let plan = Plan::new(
+            "show disk usage".to_string(),
+            "one step".to_string(),
+            "because".to_string(),
+            vec![PlanStep::new(
+                ActionName::parse("GetDiskUsage").unwrap(),
+                "check disk usage".to_string(),
+                sysknife_brain::planner::PlanRiskLevel::Low,
+                serde_json::json!({}),
+            )
+            .expect("valid step")],
+        )
+        .expect("valid plan");
+        let serialised = serde_json::to_value(&plan).expect("serialise brain plan");
+        let plan_output = SysknifeMcpServer::for_distro(None)
+            .plan_and_attribute(serialised, client())
+            .await
+            .expect("plan over the socket");
+        assert_eq!(
+            plan_output.host.as_ref().map(|h| h.name.as_str()),
+            Some("web01"),
+            "the plan must name the host that answered"
+        );
+        assert_eq!(plan_output.steps[0].transaction_id, "tx-preview-1");
+        assert_eq!(plan_output.steps[0].command, "get-disk-usage --dry-run");
 
         server.abort();
     }
@@ -3980,6 +4272,16 @@ mod unattended_tests {
                             "request_id": req["request_id"],
                             "approval_receipt": format!("minted-for-{tx}"),
                         }),
+                        Some("query_state") => serde_json::json!({
+                            "type": "state_response",
+                            "request_id": req["request_id"],
+                            "state": {
+                                "host_name": "web01", "deployment": "",
+                                "services": [], "flatpaks": [], "toolboxes": [],
+                                "layered_packages": [], "containers": [],
+                                "users": []
+                            }
+                        }),
                         Some("execute") => serde_json::json!({
                             "type": "job_completed",
                             "result": {
@@ -4289,6 +4591,8 @@ mod unattended_tests {
             intent: "check disk".into(),
             summary: String::new(),
             explanation: String::new(),
+            host: None,
+            warnings: Vec::new(),
             steps: vec![PlanStepOutput {
                 action_name: "GetDiskUsage".into(),
                 params: serde_json::json!({}),
@@ -4355,10 +4659,16 @@ mod unattended_tests {
             params: planned.params.clone(),
             approval_receipt: None,
         };
-        let out = execute_steps_with_client(daemon.client(), vec![step], server.unattended.clone())
+        let out = execute_and_attribute(daemon.client(), vec![step], server.unattended.clone())
             .await
             .expect("the server approves what it planned");
         assert_eq!(out.steps[0].status, "succeeded");
+        assert_eq!(
+            out.host.as_ref().map(|h| h.name.as_str()),
+            Some("web01"),
+            "the unattended execute result must name the host that answered"
+        );
+        assert!(out.warnings.is_empty());
     }
 
     /// `sysknife_query_history` lists queued transactions to anyone, and one
