@@ -1034,6 +1034,33 @@ async fn postgres_backend_checkpoint_anchors_and_verify_reports_truncation() {
         String::from_utf8_lossy(&checkpoint.stderr)
     );
 
+    // Control, before anything is deleted: `audit verify` must find the
+    // anchored tip in the Postgres chain. An empty row set also reads as
+    // Truncated, so step 3 alone passes a verify that reads no rows (#824).
+    let intact = cli()
+        .env("XDG_CONFIG_HOME", &config_root)
+        .env("HOME", dir.path())
+        .env("SYSKNIFE_DATABASE_PATH", &db_path)
+        .env("SYSKNIFE_CHECKPOINT_DB", &anchor_url)
+        .args(["audit", "verify", "--json"])
+        .output()
+        .expect("run audit verify on the intact chain");
+    assert_eq!(
+        intact.status.code(),
+        Some(0),
+        "an intact anchored postgres chain must verify with exit 0\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&intact.stdout),
+        String::from_utf8_lossy(&intact.stderr)
+    );
+    let intact_doc: serde_json::Value =
+        serde_json::from_slice(&intact.stdout).expect("--json emits one document");
+    assert_eq!(
+        intact_doc["audit_anchor"]["status"],
+        "consistent",
+        "the anchor check must find the anchored tip in the postgres chain: {}",
+        String::from_utf8_lossy(&intact.stdout)
+    );
+
     // Step 2: an attacker with write access to the store deletes the tail.
     sqlx_core::query::query(sqlx_core::sql_str::AssertSqlSafe(format!(
         "DELETE FROM {CHAIN_SCHEMA}.transactions WHERE seq = 2"
@@ -1076,6 +1103,13 @@ async fn postgres_backend_checkpoint_anchors_and_verify_reports_truncation() {
         "truncated",
         "the anchor check must report the truncation: {}",
         String::from_utf8_lossy(&verify.stdout)
+    );
+    // Seq 1 survives the delete. Naming it shows the verdict was measured
+    // against the truncated postgres chain; an empty read ends at seq=0.
+    let detail = doc["audit_anchor"]["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("seq=2 was anchored but the chain now ends at seq=1."),
+        "the truncation must be measured against the postgres chain, got: {detail}"
     );
     assert_eq!(doc["status"], "broken");
 }

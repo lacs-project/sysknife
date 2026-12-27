@@ -98,6 +98,40 @@ while IFS= read -r path; do
     fi
 done <<<"$marker_files"
 
+# Coverage is per test, not per file (#824). cli_smoke.rs holds two live
+# contracts behind two filtered steps, and a per-file check stayed green with
+# either step deleted. live_tests holds every #[ignore] test as "stem:name".
+ignored_names() {
+    awk '
+        /^[[:space:]]*#\[ignore/ { ignored = 1 }
+        /^[[:space:]]*#\[(tokio::)?test[](]/ { test = 1 }
+        /^[[:space:]]*(async[[:space:]]+)?fn[[:space:]]/ {
+            if (ignored && test) {
+                sub(/^[[:space:]]*(async[[:space:]]+)?fn[[:space:]]+/, "")
+                sub(/[^A-Za-z0-9_].*/, "")
+                print
+            }
+            ignored = 0
+            test = 0
+        }
+    ' "$1"
+}
+
+live_tests=()
+for stem in "${marker_stems[@]}"; do
+    path="${marker_path[$stem]}"
+    mapfile -t names < <(ignored_names "$path")
+    # A test the parser cannot name would drop out of the per-test checks, so
+    # every #[ignore] in the file has to come back as a name.
+    declared="$(grep -Ec '^[[:space:]]*#\[ignore' "$path" || true)"
+    if [ "${#names[@]}" -ne "$declared" ]; then
+        report "${path#"$repo_root"/} has $declared #[ignore] attributes but the guard can name ${#names[@]} tests, so per-test coverage cannot be checked"
+    fi
+    for name in "${names[@]}"; do
+        live_tests+=("$stem:$name")
+    done
+done
+
 # cargo's two flags for #[ignore] tests. `--ignored` runs only them,
 # `--include-ignored` runs them alongside the rest; either is acceptable, and
 # neither is optional.
@@ -107,9 +141,11 @@ ignore_flag_re='(^|[[:space:]])(--include-ignored|--ignored)([[:space:]]|$)'
 # Shared assertions for one cargo invocation.
 # --------------------------------------------------------------------------
 # `where` is a human-readable location for the diagnostic; `cmd` is the whole
-# invocation on one line with runs of whitespace squashed.
+# invocation on one line with runs of whitespace squashed. Sets `selected` to
+# the live tests the invocation runs.
 check_invocation() {
     local where="$1" cmd="$2"
+    selected=()
 
     local harness_args="${cmd#* -- }"
     if [[ "$harness_args" == "$cmd" ]] || ! [[ "$harness_args" =~ $ignore_flag_re ]]; then
@@ -142,6 +178,23 @@ check_invocation() {
         esac
     done
 
+    # libtest reads filters after `--` as well, and --skip removes a test from
+    # the run however the step is filtered.
+    if [[ "$harness_args" != "$cmd" ]]; then
+        skip=0
+        for tok in $harness_args; do
+            if [ "$skip" = 1 ]; then skip=0; continue; fi
+            case "$tok" in
+                --skip | --skip=*)
+                    report "$where passes --skip, so a live contract can be left out of the run"
+                    [ "$tok" != --skip ] || skip=1
+                    ;;
+                -* | '\') ;;
+                *) filters+=("$tok") ;;
+            esac
+        done
+    fi
+
     local file="${marker_path[$target]:-}"
     if [ -z "$file" ]; then
         # Every target invoked by the live job must retain its fail-closed
@@ -155,25 +208,21 @@ check_invocation() {
         return
     fi
 
-    for tok in ${filters+"${filters[@]}"}; do
-        # The filter has to name an #[ignore]d test in the file this step
-        # targets. Walk up from the fn to the nearest attribute block so a
-        # non-ignored test cannot satisfy an --ignored run.
-        if ! awk -v name="$tok" '
-            /^[[:space:]]*#\[ignore/ { ignored = 1 }
-            /^[[:space:]]*#\[(tokio::)?test\]/ { test = 1 }
-            /^[[:space:]]*(async[[:space:]]+)?fn[[:space:]]/ {
-                if ($0 ~ ("fn[[:space:]]+" name "[[:space:]]*\\(") && ignored && test) {
-                    found = 1
-                    exit
-                }
-                ignored = 0
-                test = 0
-            }
-            END { exit found ? 0 : 1 }
-        ' "$file"; then
-            report "$where filters on '$tok', which is not an #[ignore] test in ${file#"$repo_root"/}; the step would run 0 tests and exit 0"
-        fi
+    # With no filter the invocation runs every live test of the target.
+    local entry
+    if [ "${#filters[@]}" -eq 0 ]; then
+        for entry in "${live_tests[@]}"; do
+            [[ "$entry" != "$target:"* ]] || selected+=("$entry")
+        done
+        return
+    fi
+    for tok in "${filters[@]}"; do
+        # A filter has to name an #[ignore]d test in the file this step
+        # targets, or the step is green while running nothing.
+        case " ${live_tests[*]} " in
+            *" $target:$tok "*) selected+=("$target:$tok") ;;
+            *) report "$where filters on '$tok', which is not an #[ignore] test in ${file#"$repo_root"/}; the step would run 0 tests and exit 0" ;;
+        esac
     done
 }
 
@@ -197,6 +246,7 @@ extract_job() {
 # is what let #340's step regress unnoticed.
 extract_steps() {
     awk '
+        /^[[:space:]]*#/ { next }
         /^      - name:/ {
             if (buf != "") printf "%s\x1e", buf
             buf = $0
@@ -214,7 +264,7 @@ else
     grep -Eq "^[[:space:]]+$require_token: [\"']?1[\"']?([[:space:]]|$)" <<<"$job" \
         || report "$ci_yml postgres-contract job is missing $require_token"
 
-    ci_targets=""
+    ci_selected=" "
     while IFS= read -r step; do
         [ -n "$step" ] || continue
         case "$step" in
@@ -234,17 +284,14 @@ else
             continue
         fi
         check_invocation "$ci_yml postgres-contract step '$step_name'" "$step"
-        if [[ "$step" =~ --test[[:space:]]+([A-Za-z0-9_]+) ]]; then
-            ci_targets="$ci_targets ${BASH_REMATCH[1]}"
-        fi
+        ci_selected+="${selected[*]} "
     done < <(extract_steps "$job")
 
-    # Every live-contract file needs a step. Deleting #340's step, which this
-    # check used to allow, fails here.
-    for stem in "${marker_stems[@]}"; do
-        case " $ci_targets " in
-            *" $stem "*) ;;
-            *) report "$ci_yml postgres-contract job runs no step against --test $stem, whose ${marker_path[$stem]##*/} is a live $require_token contract" ;;
+    # Every live test needs a step that runs it. Deleting a step fails here.
+    for entry in "${live_tests[@]}"; do
+        case "$ci_selected" in
+            *" $entry "*) ;;
+            *) report "$ci_yml postgres-contract job runs no step that selects ${entry#*:} in --test ${entry%%:*}" ;;
         esac
     done
 fi
@@ -267,7 +314,7 @@ extract_invocations() {
     ' "$1"
 }
 
-declare -A local_target_count=()
+local_selected=" "
 invocation=0
 while IFS= read -r -d $'\x1e' stmt; do
     [ -n "$stmt" ] || continue
@@ -295,22 +342,26 @@ while IFS= read -r -d $'\x1e' stmt; do
         report "$ci_local invocation $invocation must set SYSKNIFE_REQUIRE_POSTGRES=1"
     fi
     check_invocation "$ci_local invocation $invocation" "$parsed"
-    if [[ "$parsed" =~ --test[[:space:]]+([A-Za-z0-9_]+) ]]; then
-        target="${BASH_REMATCH[1]}"
-        local_target_count["$target"]=$(( ${local_target_count["$target"]:-0} + 1 ))
-    fi
+    # The container-start path passes the database URL on the command; the
+    # exported-URL path inherits it.
+    branch=exported
+    [[ "$environment" != *SYSKNIFE_TEST_POSTGRES_URL=* ]] || branch=container
+    for entry in ${selected+"${selected[@]}"}; do
+        local_selected+="$branch:$entry "
+    done
 done < <(extract_invocations "$ci_local")
 
-# Both entry paths, for every contract. ci-local.sh reaches the database two
+# Both entry paths, for every live test. ci-local.sh reaches the database two
 # ways (URL already exported, container started here) and a contributor who
-# takes either one has to run the same set CI does.
-# The lower bound reflects those two current paths; adding another entry path
-# also requires revisiting this coverage check.
-for stem in "${marker_stems[@]}"; do
-    count="${local_target_count[$stem]:-0}"
-    if [ "$count" -lt 2 ]; then
-        report "$ci_local runs --test $stem in $count branch(es); both the exported-URL path and the container-start path must run it"
-    fi
+# takes either one has to run the same set CI does. Adding another entry path
+# also requires revisiting this check.
+for entry in "${live_tests[@]}"; do
+    for branch in exported container; do
+        case "$local_selected" in
+            *" $branch:$entry "*) ;;
+            *) report "$ci_local $branch-database branch runs no invocation that selects ${entry#*:} in --test ${entry%%:*}" ;;
+        esac
+    done
 done
 
 if [ "$failures" -ne 0 ]; then
@@ -318,5 +369,5 @@ if [ "$failures" -ne 0 ]; then
     exit 1
 fi
 
-printf 'postgres-contract guard passed: %d live contract file(s) (%s), each run with an ignore flag by ci.yml and by both ci-local.sh branches.\n' \
-    "${#marker_stems[@]}" "${marker_stems[*]}"
+printf 'postgres-contract guard passed: %d live test(s) in %d contract file(s) (%s), each selected with an ignore flag by ci.yml and by both ci-local.sh branches.\n' \
+    "${#live_tests[@]}" "${#marker_stems[@]}" "${marker_stems[*]}"
