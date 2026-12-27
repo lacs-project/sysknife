@@ -54,8 +54,8 @@ use rmcp::{
     model::{
         CallToolResult, ContentBlock, Implementation, ListResourceTemplatesResult,
         ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams,
-        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
-        ServerConfig, Tool, ToolAnnotations,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResultType,
+        ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     schemars, tool, tool_handler, tool_router,
     transport::stdio,
@@ -1009,6 +1009,33 @@ fn sysknife_about_resource() -> Resource {
         .with_mime_type("text/plain")
 }
 
+// `result_type`, `ttl_ms` and `cache_scope` arrived with the 2026-07-28
+// protocol revision. Declining to advertise a cache scope or a TTL keeps every
+// client asking the daemon rather than replaying a stored answer. Emit
+// `resultType: "complete"` explicitly: some clients (Codewhale) require the
+// field on modern results even though the spec allows it to be absent.
+fn sysknife_resources_listing() -> ListResourcesResult {
+    ListResourcesResult {
+        resources: vec![sysknife_about_resource()],
+        next_cursor: None,
+        meta: None,
+        result_type: Some(ResultType::COMPLETE),
+        ttl_ms: None,
+        cache_scope: None,
+    }
+}
+
+fn sysknife_resource_templates_listing() -> ListResourceTemplatesResult {
+    ListResourceTemplatesResult {
+        resource_templates: Vec::new(),
+        next_cursor: None,
+        meta: None,
+        result_type: Some(ResultType::COMPLETE),
+        ttl_ms: None,
+        cache_scope: None,
+    }
+}
+
 #[tool_router]
 impl SysknifeMcpServer {
     /// Plan a Linux system administration intent.
@@ -1143,14 +1170,7 @@ impl ServerHandler for SysknifeMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        Ok(ListResourcesResult {
-            resources: vec![sysknife_about_resource()],
-            next_cursor: None,
-            meta: None,
-            result_type: None,
-            ttl_ms: None,
-            cache_scope: None,
-        })
+        Ok(sysknife_resources_listing())
     }
 
     async fn list_resource_templates(
@@ -1158,18 +1178,7 @@ impl ServerHandler for SysknifeMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        // `result_type`, `ttl_ms` and `cache_scope` arrived with the 2026-07-28
-        // protocol revision. All three stay `None`: absent `result_type` means
-        // "complete", and declining to advertise a cache scope or a TTL keeps
-        // every client asking the daemon rather than replaying a stored answer.
-        Ok(ListResourceTemplatesResult {
-            resource_templates: Vec::new(),
-            next_cursor: None,
-            meta: None,
-            result_type: None,
-            ttl_ms: None,
-            cache_scope: None,
-        })
+        Ok(sysknife_resource_templates_listing())
     }
 
     async fn read_resource(
@@ -3439,6 +3448,26 @@ mod tests {
             Some(SYSKNIFE_DISCOVERY_DESCRIPTION)
         );
         assert_eq!(resource.mime_type.as_deref(), Some("text/plain"));
+    }
+
+    #[test]
+    fn resource_listings_emit_explicit_complete_result_type() {
+        let resources = sysknife_resources_listing();
+        assert_eq!(resources.result_type, Some(ResultType::COMPLETE));
+        let resources = serde_json::to_value(resources).expect("resources listing serializes");
+        assert_eq!(
+            resources["resultType"], "complete",
+            "modern MCP clients require resultType on resources/list"
+        );
+
+        let templates = sysknife_resource_templates_listing();
+        assert_eq!(templates.result_type, Some(ResultType::COMPLETE));
+        let templates =
+            serde_json::to_value(templates).expect("resource templates listing serializes");
+        assert_eq!(
+            templates["resultType"], "complete",
+            "modern MCP clients require resultType on resources/templates/list"
+        );
     }
 
     #[test]
