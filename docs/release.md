@@ -75,7 +75,9 @@ Until then, expect a minor bump whenever a release removes or renames something.
 ## What the workflow publishes
 
 Pushing a tag matching `vMAJOR.MINOR.PATCH` on `main` starts
-`.github/workflows/release.yml`. It:
+`.github/workflows/release.yml`, and
+[`release-cut`](#cut-a-release-from-the-actions-page) creates such a tag and
+starts the same workflow. It:
 
 1. Verifies the tag against every Cargo and npm package version.
 2. Builds `sysknife` and `sysknife-daemon` on native Linux x86_64 and aarch64
@@ -175,8 +177,8 @@ The tag pattern does not accept prerelease suffixes. Do not move or reuse a
 published tag. If publication partly fails, diagnose and rerun the workflow on
 the same commit; do not publish a different tree under the same version.
 
-Tags are signed. SSH signing is configured per repository so it cannot leak into
-unrelated work:
+Tags pushed by hand are signed; `release-cut` tags are not. SSH signing is
+configured per repository so it cannot leak into unrelated work:
 
 ```bash
 ssh-keygen -t ed25519 -f ~/.ssh/git-signing -C "sysknife git signing"
@@ -188,6 +190,46 @@ git config tag.gpgsign true
 
 Verify before pushing: `git tag -v v0.2.15` must report a good signature. An
 unverifiable tag on a published release is worse than an unsigned one.
+
+### Cut a release from the Actions page
+
+The `release-cut` workflow tags a release when no checkout with a signing key is
+at hand. The release commit, with its version bump and changelog, must already be
+on `main`.
+
+1. Open **Actions**, choose **release-cut**, and select **Run workflow**. Leave
+   **Use workflow from** on `main`.
+2. Enter the version without a `v`, such as `0.34.0`, and the full 40-character
+   SHA of the release commit. Select **Run workflow**.
+
+It creates nothing unless all of these hold:
+
+- the commit is on `main` and its `ci` push run succeeded;
+- every version site holds the version, `changelog.d/` has no fragment,
+  `## [Unreleased]` is empty and the version's changelog section is not;
+- both package registries answer, the MCP Registry manifest is coherent, and
+  `release.yml` at that commit can be dispatched.
+
+It then creates an annotated tag with the message `SysKnife vX.Y.Z` and starts
+`release.yml` on it. That run publishes as it does for a hand-pushed tag, and on
+this path it replaces the generated release notes with the `CHANGELOG.md`
+section. A green `release-cut` run means `release.yml` was started, so follow the
+link in its summary to see the release finish.
+
+The tag is **not signed**, because the workflow holds no signing key, and
+`git tag -v` reports no signature. Push a signed tag by hand when a release needs
+one.
+
+After a failure, run `release-cut` again with the same inputs. It keeps an
+annotated tag that already names the commit and refuses a tag that names another.
+It starts no second `release.yml` run while one is going or after one has
+succeeded. When `release.yml` failed, **Re-run failed jobs** on that run is the
+shorter retry; its build artifacts are kept for one day.
+
+Run `release-cut` soon after the release commit merges. GitHub can refuse the tag
+push with ``without `workflows` permission`` when files under
+`.github/workflows/` have changed on `main` since that commit. Nothing is created
+then; push a signed tag by hand.
 
 ### Changelog fragments
 
@@ -217,7 +259,7 @@ holds tracked files only and the entry would be left out of the release.
 
 One directory listing cannot be updated from CI, so the release workflow files a
 checklist issue titled `Post-release manual steps for <tag>` and assigns it to
-whoever pushed the tag. It carries the exact commands and the real checksum read
+whoever pushed the tag or ran `release-cut`. It carries the exact commands and the real checksum read
 from that release's `sha256sums-linux-x86_64.txt`. New checklists carry the
 `documentation` and `maintainer-only` labels. If the release job is rerun for the
 same tag, it keeps the existing checklist instead of creating a duplicate; when

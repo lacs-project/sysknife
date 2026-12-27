@@ -116,6 +116,9 @@ jobs:
       - name: Check npm publishes only after crates.io
         run: bash tests/release/release-publish-order.test.sh
 
+      - name: Check a release cut from the Actions page
+        run: bash tests/release/release-cut.test.sh
+
       - name: Test internal dependency pin coverage
         run: bash tests/release/release-version-pins.test.sh
 

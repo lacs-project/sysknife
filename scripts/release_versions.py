@@ -13,6 +13,8 @@ Subcommands:
   sites           every file the registry accounts for, one per line
   bump <version>  write <version> everywhere, refusing on anything unexpected
   fragment        read one changelog fragment on stdin; exit 0 when valid, 3 when not
+  notes <version> the body of that release's CHANGELOG section
+  settled         refuse a tree with a change its latest release heading does not cover
 
 `bump` also folds changelog.d/*.md into the new release section; see
 changelog.d/README.md for the format.
@@ -598,6 +600,35 @@ def cmd_bump_in_place(cfg: dict, target: str, when: str | None, pr_of) -> None:
     print(f"{written} version field(s) written")
 
 
+def cmd_notes(cfg: dict, version: str) -> None:
+    rel = cfg["changelog"]
+    text = (ROOT / rel).read_text(encoding="utf-8")
+    headings = list(re.finditer(rf"^## \[{re.escape(version)}\][^\n]*$", text, re.M))
+    if len(headings) != 1:
+        die(f"{rel}: expected exactly one ## [{version}] section, found {len(headings)}")
+    rest = text[headings[0].end():]
+    following = re.search(r"^## \[", rest, re.M)
+    body = rest[: following.start() if following else len(rest)].strip()
+    if not body:
+        die(f"{rel}: the ## [{version}] section is empty, so this release has no notes")
+    print(body)
+
+
+def cmd_settled(cfg: dict) -> None:
+    """A release commit has folded every fragment and left [Unreleased] empty."""
+    pending = [f"{FRAGMENT_DIR}/{path.name}" for path in fragment_files(ROOT)]
+    text = (ROOT / cfg["changelog"]).read_text(encoding="utf-8")
+    head = cfg["unreleased_heading"]
+    if text.count(head) != 1:
+        die(f"{cfg['changelog']}: expected exactly one {head!r}")
+    body = text.split(head, 1)[1]
+    following = re.search(r"^## \[", body, re.M)
+    if body[: following.start() if following else len(body)].strip():
+        pending.append(f"entries under {head}")
+    if pending:
+        die(f"changes not in the latest release section: {', '.join(pending)}")
+
+
 def cmd_fragment() -> None:
     try:
         parse_fragment(sys.stdin.buffer.read().decode("utf-8"))
@@ -622,6 +653,12 @@ def main() -> None:
         cmd_check(cfg, expected)
     elif cmd == "sites":
         cmd_sites(cfg)
+    elif cmd == "notes":
+        if len(argv) < 2:
+            die("notes needs a version")
+        cmd_notes(cfg, argv[1].lstrip("v"))
+    elif cmd == "settled":
+        cmd_settled(cfg)
     elif cmd == "bump":
         if len(argv) < 2:
             die("bump needs a version")

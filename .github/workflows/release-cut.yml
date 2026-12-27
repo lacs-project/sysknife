@@ -1,0 +1,202 @@
+---
+# Release from the Actions page, when no checkout with a signing key is at hand.
+#
+# Takes the version and the full SHA of the release commit, runs the checks that
+# must hold before a tag exists, creates an annotated tag and starts release.yml
+# on it. release.yml does the building and publishing, exactly as for a
+# hand-pushed tag, and puts the CHANGELOG section into the release notes.
+#
+# Run it again after a failure. An existing annotated tag of the same commit is
+# kept, and release.yml is not started while a run of it for that tag is going or
+# has succeeded. docs/release.md has the steps.
+name: release-cut
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, e.g. 0.34.0 (no leading v)
+        required: true
+        type: string
+      sha:
+        description: Full 40-character SHA of the release commit on main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cut
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Check the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    steps:
+      - name: Require main, a version and a full commit SHA
+        env:
+          VERSION: ${{ inputs.version }}
+          RELEASE_SHA: ${{ inputs.sha }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::run this workflow from the main branch"
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must be MAJOR.MINOR.PATCH, without a leading v"
+            exit 1
+          fi
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha must be the full 40-character commit SHA in lowercase"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Before anything from that commit runs: a SHA can name an unmerged pull
+      # request head.
+      - name: Require the commit on main
+        env:
+          RELEASE_SHA: ${{ inputs.sha }}
+        run: |
+          git fetch origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" origin/main; then
+            echo "::error::commit $RELEASE_SHA is not on main"
+            exit 1
+          fi
+          git checkout --quiet --detach "$RELEASE_SHA"
+
+      # An older commit's release.yml cannot be dispatched, and its scripts lack
+      # the checks below. Say so first, while there is no tag yet.
+      - name: Require a release.yml that can be dispatched
+        env:
+          RELEASE_SHA: ${{ inputs.sha }}
+        run: |
+          if ! grep -qx '  workflow_dispatch:' .github/workflows/release.yml; then
+            echo "::error::release.yml at $RELEASE_SHA has no workflow_dispatch trigger;" \
+              "push a signed tag by hand instead (docs/release.md)"
+            exit 1
+          fi
+
+      - name: Require successful CI on the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_SHA: ${{ inputs.sha }}
+        # A step cannot override GITHUB_SHA through env:, and on a dispatch it
+        # names the tip of main, so set it for this one command.
+        run: GITHUB_SHA="$RELEASE_SHA" bash scripts/check_release_ci.sh
+
+      - name: Require the tree to hold this version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          bash scripts/check_release_versions.sh "$VERSION"
+          python3 scripts/release_versions.py settled
+          python3 scripts/release_versions.py notes "$VERSION" > "$RUNNER_TEMP/release-notes.md"
+          {
+            echo "## Release notes for v$VERSION"
+            echo
+            cat "$RUNNER_TEMP/release-notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check registry state for resumable publishing
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/check_registry_versions.sh "$VERSION"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Check MCP Registry manifest coherence
+        run: bash tests/release/registry-manifest.test.sh
+
+  tag:
+    name: Create the annotated tag
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # push the tag
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Create and push the annotated tag
+        env:
+          VERSION: ${{ inputs.version }}
+          RELEASE_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          # Ask the origin, not the checkout: a re-run must see the tag an
+          # earlier attempt pushed.
+          existing="$(git ls-remote --tags origin "refs/tags/${tag}" "refs/tags/${tag}^{}")"
+          if [[ -n "$existing" ]]; then
+            # Only an annotated tag has a ^{} line, naming the commit it tags.
+            peeled="$(awk -v ref="refs/tags/${tag}^{}" '$2 == ref { print $1 }' <<<"$existing")"
+            if [[ "$peeled" != "$RELEASE_SHA" ]]; then
+              echo "::error::$tag already exists and is not an annotated tag of $RELEASE_SHA." \
+                "Nothing was changed."
+              exit 1
+            fi
+            echo "::notice::$tag already tags $RELEASE_SHA; keeping it"
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            tag --annotate --message "SysKnife $tag" "$tag" "$RELEASE_SHA"
+          git push origin "refs/tags/$tag"
+
+  publish:
+    name: Start release.yml on the tag
+    needs: tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # A tag pushed with GITHUB_TOKEN starts no workflow; a dispatch does.
+      actions: write
+    steps:
+      - name: Start release.yml on the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          runs="$(gh api "repos/${REPO}/actions/workflows/release.yml/runs?branch=${tag}&per_page=100" \
+            --jq '.workflow_runs[] | [.status, .conclusion // "none", .html_url] | @tsv')"
+          # A second run would rebuild the binaries and replace the published
+          # ones, so only a tag with no run, or only failed ones, gets a new run.
+          while IFS=$'\t' read -r status conclusion url; do
+            [[ -n "$status" ]] || continue
+            if [[ "$status" != completed || "$conclusion" == success ]]; then
+              echo "::notice::release.yml already has a run for $tag ($status, $conclusion);" \
+                "not starting another"
+              echo "release.yml run for \`$tag\`: $url" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done <<<"$runs"
+          url="$(gh workflow run release.yml --repo "$REPO" --ref "$tag" -f requested_by="$ACTOR")"
+          {
+            echo "Started release.yml on \`$tag\`. Nothing is published until that run is green."
+            echo "${url:-https://github.com/${REPO}/actions/workflows/release.yml}"
+          } >> "$GITHUB_STEP_SUMMARY"
