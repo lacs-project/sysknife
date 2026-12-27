@@ -381,8 +381,7 @@ gate-oc-audit, MCP gateways, generic mcp-shell).
 
 ## Status
 
-The trust chain is built, tested, and shipping. Multi-distro is the active
-milestone.
+The trust chain is built, tested, and shipping. Ubuntu is the active target.
 
 | Component | State |
 |---|---|
@@ -442,7 +441,7 @@ All config files that may contain API keys are created with `chmod 0600`.
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for the full milestone breakdown.
+See [ROADMAP.md](ROADMAP.md) for the plan by quarter.
 
 - ✅ **Ubuntu 22.04** — <!-- fig:story_run:ubuntu-22.04-gpt-oss-120b -->79/79<!-- /fig --> stories on a live VM (recorded in `tests/evidence/story-runs/`)
 - ✅ **Ubuntu 24.04 and 26.04** — <!-- fig:story_run:ubuntu-24.04-gpt-oss-120b -->79/79<!-- /fig --> and <!-- fig:story_run:ubuntu-26.04-gpt-oss-120b -->79/79<!-- /fig --> on live VMs; every LTS run has a replay twin that reproduces it
