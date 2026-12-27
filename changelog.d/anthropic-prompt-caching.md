@@ -1,0 +1,3 @@
+Changed
+
+- **The Anthropic planner marks its requests for prompt caching.** ({pr}) Each planning turn resends the tool definitions and the system prompt. Requests now carry `cache_control` markers on the last tool, on the system prompt and on the newest message, so Anthropic can serve a repeated prefix from its cache. Anthropic bills a cache write above the base input price and a cache read below it, so a single plan with no second request within five minutes costs more input than before. The prompt and tool text are unchanged (part of [#896](https://github.com/lacs-project/sysknife/issues/896)).
