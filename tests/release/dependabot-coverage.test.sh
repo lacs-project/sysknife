@@ -31,9 +31,19 @@ from pathlib import PurePosixPath
 import yaml
 
 config = yaml.safe_load(open(sys.argv[1])) or {}
-covered = {(u.get("package-ecosystem"), "/" + str(u.get("directory", "")).strip("/"))
-           for u in config.get("updates") or []}
-covered = {(eco, "/" if d == "/" else d) for eco, d in covered}
+# An entry watches what `directory` or the `directories` list names, and nothing
+# when it names neither; it never falls back to the root. Globs are compared
+# literally, so a glob entry fails closed. `open-pull-requests-limit: 0` turns
+# version updates off, so such an entry watches nothing either.
+covered = set()
+for update in config.get("updates") or []:
+    if update.get("open-pull-requests-limit") == 0:
+        continue
+    directories = update.get("directories")
+    if not isinstance(directories, list):
+        directories = [update["directory"]] if "directory" in update else []
+    for directory in directories:
+        covered.add((update.get("package-ecosystem"), "/" + str(directory).strip("/")))
 
 RULES = [
     (re.compile(r"(^|/)Cargo\.lock$"), "cargo"),
@@ -113,6 +123,41 @@ done
 printf 'demo/x.Containerfile\n' >"$work/suffixed"
 out="$(check "$work/empty.yml" "$work/suffixed" 2>&1)" && note "a suffixed Containerfile with no entry passed: $out"
 grep -q 'no docker entry for /demo' <<<"$out" || note "missing /demo docker entry not named: $out"
+
+# A `directories:` entry watches the directories it lists, not the root.
+printf 'Dockerfile\n' >"$work/root-dockerfile"
+printf 'version: 2\nupdates:\n  - package-ecosystem: "docker"\n    directories: ["/nowhere"]\n' \
+    >"$work/dirs-elsewhere.yml"
+out="$(check "$work/dirs-elsewhere.yml" "$work/root-dockerfile" 2>&1)" \
+    && note "a directories: entry for /nowhere covered the root Dockerfile: $out"
+grep -q 'no docker entry for /$' <<<"$out" || note "root docker entry not named: $out"
+
+printf 'version: 2\nupdates:\n  - package-ecosystem: "docker"\n    directories: ["/", "/demo"]\n' \
+    >"$work/dirs-listed.yml"
+printf 'Dockerfile\ndemo/x.Containerfile\n' >"$work/two-dockerfiles"
+out="$(check "$work/dirs-listed.yml" "$work/two-dockerfiles" 2>&1)" \
+    || note "a directories: entry listing / and /demo failed: $out"
+
+# `directories:` takes a list. A string there names no directory; read one
+# character at a time, its slash would count the root as watched.
+printf 'version: 2\nupdates:\n  - package-ecosystem: "docker"\n    directories: "/nowhere"\n' \
+    >"$work/dirs-string.yml"
+out="$(check "$work/dirs-string.yml" "$work/root-dockerfile" 2>&1)" \
+    && note "a directories: string covered the root Dockerfile: $out"
+grep -q 'no docker entry for /$' <<<"$out" || note "root docker entry not named for a string: $out"
+
+# An entry with neither key watches nothing.
+printf 'version: 2\nupdates:\n  - package-ecosystem: "docker"\n' >"$work/no-dir.yml"
+out="$(check "$work/no-dir.yml" "$work/root-dockerfile" 2>&1)" \
+    && note "an entry with no directory covered the root Dockerfile: $out"
+grep -q 'no docker entry for /$' <<<"$out" || note "root docker entry not named for no key: $out"
+
+# open-pull-requests-limit: 0 turns version updates off for the entry.
+printf 'version: 2\nupdates:\n  - package-ecosystem: "cargo"\n    directory: "/"\n    open-pull-requests-limit: 0\n' \
+    >"$work/limit-zero.yml"
+out="$(check "$work/limit-zero.yml" "$work/one-lock" 2>&1)" \
+    && note "an entry with open-pull-requests-limit: 0 counted as watched: $out"
+grep -q 'no cargo entry for /$' <<<"$out" || note "disabled cargo entry not named: $out"
 
 rc=0
 printf 'README.md\n' >"$work/no-locks"
