@@ -213,32 +213,39 @@ temporary copy:
 The bump refuses a fragment that is not committed, because the temporary copy
 holds tracked files only and the entry would be left out of the release.
 
-## Manual steps after publication
+## Directory listings
 
-One directory listing cannot be updated from CI, so the release workflow files a
-checklist issue titled `Post-release manual steps for <tag>` and assigns it to
-whoever pushed the tag. It carries the exact commands and the real checksum read
-from that release's `sha256sums-linux-x86_64.txt`. New checklists carry the
-`documentation` and `maintainer-only` labels. If the release job is rerun for the
-same tag, it keeps the existing checklist instead of creating a duplicate; when
-a later release runs, older open checklists are closed with a comment naming the
-superseding tag.
-
-- **Glama build spec.** The admin form is browser-only. Only the build steps
-  change per release, to the new binary URL and checksum. Leave the
-  `mcp-proxy --` prefix in the CMD arguments alone; that is how Glama exposes a
-  stdio server over HTTP.
-
-This does not block anyone installing the release. It affects discovery only, so
-it is not a release blocker, which is exactly why it needs a ticket rather than a
-line in a log nobody reads.
-
-The **official MCP Registry** publish used to sit on that list and no longer
-does. The `publish-registry` job runs after `publish-crates` and authenticates
-with GitHub Actions OIDC. That ordering is required, because the registry
-validator reads the *published* crate's rendered README for the `mcp-name:`
-marker, and the OIDC identity is required for a different reason: see
+A release needs no edit to any directory listing. The `publish-registry` job
+publishes the **official MCP Registry** listing after `publish-crates` and
+authenticates with GitHub Actions OIDC. That ordering is required, because the
+registry validator reads the *published* crate's rendered README for the
+`mcp-name:` marker, and the OIDC identity is required for a different reason: see
 [the registry notes](mcp-registry.md#authentication-namespace-comes-from-the-identity).
+
+### Glama build steps
+
+Glama builds its own image from a form that only a browser can edit:
+<https://glama.ai/mcp/servers/lacs-project/sysknife/admin/dockerfile>. Its
+**Build steps** field holds the whole contents of
+[`scripts/glama-build-steps.json`](https://github.com/lacs-project/sysknife/blob/main/scripts/glama-build-steps.json),
+pasted once. Leave the other fields alone, in particular the `mcp-proxy --`
+prefix in the CMD arguments, which is how Glama exposes a stdio server over HTTP.
+
+The steps name no version and no checksum. At build time they read the newest
+release's `sha256sums-linux-x86_64.txt`, download the CLI binary it names from
+that release's tag, check it, and install it as `/app/sysknife`. A download that
+does not match stops the build. `tests/release/glama-build-steps.test.sh` runs
+the same text against a local stand-in for GitHub Releases, so paste the file
+again only when it changes.
+
+The sums file and the binary come from the same release, so the check catches a
+truncated or mismatched download. It does not defend against someone who can
+replace that release's assets, and the steps do not check provenance (see
+[Verify the published release](#verify-the-published-release)).
+
+A Glama build installs whatever release is newest when it runs, so the listing
+shows the release that was newest at its last build. This affects discovery only
+and does not block anyone installing a release.
 
 ## Registry details
 

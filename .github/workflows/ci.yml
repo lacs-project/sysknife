@@ -143,6 +143,9 @@ jobs:
       - name: Check release rehearsal contract
         run: bash tests/release/release-rehearsal.test.sh
 
+      - name: Check the Glama build steps install a verified latest release
+        run: bash tests/release/glama-build-steps.test.sh
+
       - name: Check every release carries its provenance bundle
         run: bash tests/release/release-provenance.test.sh
 

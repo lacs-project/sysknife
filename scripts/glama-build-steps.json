@@ -1,0 +1,5 @@
+[
+  "curl -fsSL --create-dirs -o /tmp/sysknife-release/sha256sums https://github.com/lacs-project/sysknife/releases/latest/download/sha256sums-linux-x86_64.txt",
+  "cd /tmp/sysknife-release && asset=$(awk '$2 ~ /^sysknife-v[0-9.]+-linux-x86_64$/ { print $2 }' sha256sums) && tag=${asset#sysknife-} && curl -fsSL -o sysknife \"https://github.com/lacs-project/sysknife/releases/download/${tag%-linux-x86_64}/$asset\"",
+  "cd /tmp/sysknife-release && awk '$2 ~ /^sysknife-v[0-9.]+-linux-x86_64$/ { print $1 \"  sysknife\" }' sha256sums | sha256sum -c - && install -m 0755 sysknife /app/sysknife && /app/sysknife --version"
+]
