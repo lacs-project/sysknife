@@ -1165,10 +1165,15 @@ pub async fn run_doctor(
 // run_history
 // ---------------------------------------------------------------------------
 
-/// Query past SysKnife execution history via `ListJobHistory`.
+/// Query past SysKnife execution history.
+///
+/// The table for people is the text the daemon formats for `ListJobHistory`. It
+/// shortens the transaction ids and has no timestamps, so `json` asks for the
+/// typed rows instead. Both send the filters built here.
 pub async fn run_history(
     args: HistoryArgs,
     socket: SocketTarget,
+    json: bool,
     log: &Logger,
 ) -> Result<(), CliError> {
     let since = match args.since.as_deref() {
@@ -1200,11 +1205,25 @@ pub async fn run_history(
     );
 
     let client = DaemonClient::new(socket);
-    let output =
-        tokio::task::spawn_blocking(move || client.query_action("ListJobHistory", &params))
-            .await
-            .map_err(|e| CliError::ConfigOrDaemon(format!("join: {e}")))?
-            .map_err(|e| CliError::ConfigOrDaemon(e.to_string()))?;
+    let output = tokio::task::spawn_blocking(move || {
+        if !json {
+            return client
+                .query_action("ListJobHistory", &params)
+                .map_err(|e| e.to_string());
+        }
+        let entries = client
+            .query_history(
+                Some(args.limit),
+                params["status_filter"].as_str(),
+                params["action_filter"].as_str(),
+                params["since"].as_str(),
+            )
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&entries).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| CliError::ConfigOrDaemon(format!("join: {e}")))?
+    .map_err(CliError::ConfigOrDaemon)?;
 
     log.println(&output);
     Ok(())
@@ -6051,6 +6070,7 @@ mod tests {
         let result = run_history(
             args,
             SocketTarget::Unix(PathBuf::from("/nonexistent.sock")),
+            false,
             &log,
         )
         .await;
@@ -6077,6 +6097,7 @@ mod tests {
         let result = run_history(
             args,
             SocketTarget::Unix(PathBuf::from("/nonexistent.sock")),
+            false,
             &log,
         )
         .await;
