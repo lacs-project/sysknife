@@ -12,8 +12,6 @@ mod render;
 mod runner;
 mod unattended;
 
-use clap::Parser;
-
 use crate::cli::{Cli, Command};
 use crate::runner::{Logger, RunOpts};
 
@@ -26,7 +24,7 @@ use crate::runner::{Logger, RunOpts};
 /// so the config load has to happen here, before the runtime is constructed.
 /// Everything after `block_on` behaves exactly as it did under the attribute.
 fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse_args(std::env::args_os()).unwrap_or_else(|e| e.exit());
 
     // Apply `~/.config/sysknife/config.toml` as env-var defaults so the rest of
     // the CLI — and the MCP server, which shares this entry point — reads the
@@ -435,7 +433,7 @@ mod pin_requirement_tests {
         }
 
         // The external-subcommand path real intent words take.
-        let cli = Cli::try_parse_from(["sysknife", "check", "disk", "usage"]).unwrap();
+        let cli = Cli::try_parse_args(["sysknife", "check", "disk", "usage"]).unwrap();
         assert_eq!(
             pin_requirement(cli.command.as_ref()),
             PinRequirement::DaemonProbe,
@@ -493,7 +491,7 @@ mod dangerously_skip_approval_wiring_tests {
     // drift from the other silently.
     #[test]
     fn dangerously_skip_approval_alone_does_not_imply_yes_max_risk_or_non_interactive() {
-        let cli = Cli::try_parse_from([
+        let cli = Cli::try_parse_args([
             "sysknife",
             "--dangerously-skip-approval",
             "check disk usage",

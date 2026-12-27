@@ -11,10 +11,14 @@
 //! any first argument that does not match a named subcommand is captured there.
 //! `sysknife "check disk usage"` and `sysknife check disk usage` both produce an
 //! `Intent` variant; the words are joined with spaces to form the intent string.
+//!
+//! clap does not look for flags in those words, so [`Cli::try_parse_args`]
+//! refuses an intent that has one of the CLI's own flags as a separate word.
 
 use std::ffi::OsString;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::error::ErrorKind;
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 use sysknife_types::JobState;
 
@@ -80,6 +84,54 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+impl Cli {
+    /// Parse the process arguments, first one included.
+    ///
+    /// Use this instead of [`Parser::try_parse_from`], which accepts
+    /// `sysknife --yes "check disk usage" --dry-run` and makes `--dry-run` a
+    /// word of the intent, so the plan runs instead of being previewed.
+    pub fn try_parse_args<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let cli = Self::try_parse_from(args)?;
+        if let Some(Command::Intent(words)) = &cli.command {
+            if let Some(flag) = own_flag_in(words) {
+                return Err(Self::command().error(
+                    ErrorKind::ArgumentConflict,
+                    format!(
+                        "'{flag}' is a flag of sysknife, but here it would be read as part of the intent\n\n\
+                         Put flags first:         sysknife {flag} ... \"your intent\"\n\
+                         Or quote it as text:     sysknife \"your intent {flag} ...\""
+                    ),
+                ));
+            }
+        }
+        Ok(cli)
+    }
+}
+
+/// The first word that is a long flag of `sysknife` itself, as `--flag` or
+/// `--flag=value`. A flag name inside a quoted argument is not a word of its
+/// own, so it stays text.
+fn own_flag_in(words: &[OsString]) -> Option<String> {
+    let mut command = Cli::command();
+    // Adds `--help` and `--version`.
+    command.build();
+    let flags: Vec<&str> = command
+        .get_arguments()
+        .filter_map(|arg| arg.get_long())
+        .collect();
+    words.iter().find_map(|word| {
+        // The value after `=` can be a path that is not UTF-8.
+        let word = word.to_string_lossy();
+        let name = word.strip_prefix("--")?;
+        let name = name.split_once('=').map_or(name, |(name, _)| name);
+        flags.contains(&name).then(|| format!("--{name}"))
+    })
 }
 
 /// Named subcommands for `sysknife`.
@@ -489,6 +541,81 @@ mod tests {
         let cli = Cli::try_parse_from(["sysknife", "check disk usage"]).unwrap();
         let intent = cli.command.as_ref().unwrap().intent_string().unwrap();
         assert_eq!(intent, "check disk usage");
+    }
+
+    #[test]
+    fn a_flag_after_the_intent_is_refused() {
+        for (args, flag) in [
+            (&["check disk usage", "--dry-run"][..], "--dry-run"),
+            (&["check", "disk", "--dry-run", "usage"][..], "--dry-run"),
+            (&["check disk usage", "--max-risk", "low"][..], "--max-risk"),
+            (&["check disk usage", "--max-risk=low"][..], "--max-risk"),
+            (&["check disk usage", "--", "--dry-run"][..], "--dry-run"),
+        ] {
+            let argv = ["sysknife", "--yes"].iter().chain(args);
+            let error = Cli::try_parse_args(argv).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+            assert!(error.to_string().contains(flag), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_flag_after_a_leading_double_dash_is_refused() {
+        let error = Cli::try_parse_args(["sysknife", "--", "--dry-run"]).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_flag_whose_value_is_not_utf_8_is_refused_after_the_intent() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let flag = OsString::from_vec(b"--log-to=/tmp/\xff".to_vec());
+        let argv = ["sysknife".into(), "check disk usage".into(), flag];
+        let error = Cli::try_parse_args(argv).unwrap_err();
+        assert!(error.to_string().contains("'--log-to'"), "{error}");
+    }
+
+    #[test]
+    fn every_flag_of_the_cli_is_refused_after_the_intent() {
+        let mut command = Cli::command();
+        command.build();
+        let flags: Vec<String> = command
+            .get_arguments()
+            .filter_map(|arg| arg.get_long().map(|long| format!("--{long}")))
+            .collect();
+        for expected in ["--yes", "--dangerously-skip-approval", "--log-to", "--help"] {
+            assert!(flags.iter().any(|flag| flag == expected), "{flags:?}");
+        }
+        for flag in flags {
+            assert!(
+                Cli::try_parse_args(["sysknife", "check disk usage", &flag]).is_err(),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flag_name_that_is_not_a_separate_flag_stays_text() {
+        for args in [
+            &["what does --dry-run do"][..],
+            &["--dry-run", "what does --dry-run do"][..],
+            &["explain", "apt", "--no-install-recommends"][..],
+            &["explain", "--dry-runs"][..],
+            &["show", "df", "-h"][..],
+        ] {
+            let cli = Cli::try_parse_args(["sysknife"].iter().chain(args)).unwrap();
+            let words: Vec<_> = args.iter().filter(|arg| **arg != "--dry-run").collect();
+            let expected = words.iter().map(|w| **w).collect::<Vec<_>>().join(" ");
+            assert_eq!(cli.command.unwrap().intent_string().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn global_flags_still_work_after_a_subcommand() {
+        let cli = Cli::try_parse_args(["sysknife", "doctor", "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(cli.command, Some(Command::Doctor)));
     }
 
     #[test]

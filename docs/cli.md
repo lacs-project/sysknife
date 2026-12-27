@@ -465,8 +465,14 @@ History is persisted to `~/.local/share/sysknife/history` between sessions.
 
 ## Global flags
 
-Global flags may appear before or after a subcommand. Their behavior depends on
-the command:
+Global flags may appear before or after a subcommand. With a free-form intent,
+put them before it: `sysknife --dry-run "check disk usage"`. The words after an
+intent starts are its text, also after `--`, so one that is a long flag of
+`sysknife` (`--dry-run`, `--max-risk=low`) is refused with exit code 2 and
+nothing runs. Short flags such as `-h` stay text. To use a flag name as text,
+quote it with the intent: `sysknife "what does --dry-run do"`.
+
+The behavior of the flags depends on the command:
 
 - `--yes`, `--step-by-step` and the unattended auto-approval override apply to
   free-form intents and the REPL. `approve` always requires human confirmation.
