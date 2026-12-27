@@ -2,6 +2,7 @@
 
 - **Status:** done
 - **Commit / branch:** `feat/get-dir-size` @ `9f04997` (rebased on `origin/main` `8d536ee`), pushed to fork `charbeljc/sysknife`
+- **Pull request:** [lacs-project/sysknife#985](https://github.com/lacs-project/sysknife/pull/985) — **draft**, opened at the scrum-master's request; refs #984 (no `Closes` until ready). Final comment carries this receipt path.
 - **Ticket:** upstream [lacs-project/sysknife#984](https://github.com/lacs-project/sysknife/issues/984)
 
 ## Changed files
