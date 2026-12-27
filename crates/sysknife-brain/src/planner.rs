@@ -726,7 +726,10 @@ fn build_provider(
                 .http_client(http.clone())
                 .build()
                 .map_err(|e| format!("failed to initialize anthropic provider: {e}"))?;
-            let completion_model = client.completion_model(&model);
+            // Every turn resends the tools and the system prompt, and Anthropic
+            // caches only up to a `cache_control` marker. This marks the last
+            // tool, the system prompt and the newest message.
+            let completion_model = client.completion_model(&model).with_prompt_caching();
             Box::new(RigCompletionAdapter::new(completion_model))
         }
         ProviderConfig::Ollama { base_url, model } => {
@@ -1798,6 +1801,148 @@ mod tests {
         let result = outcome.expect("the provider call never returned");
         let err = result.expect_err("a silent provider must not succeed");
         assert!(err.is_retryable(), "a timeout should be retryable: {err}");
+    }
+
+    /// Read one HTTP request, return its body, and answer with a turn that
+    /// calls a tool the planner does not have, so the planner asks again.
+    async fn answer_one_anthropic_turn(listener: &tokio::net::TcpListener) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        let body = loop {
+            let read = socket.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "the client closed before the body arrived");
+            raw.extend_from_slice(&chunk[..read]);
+            let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .expect("the request has a content-length")
+                .trim()
+                .parse()
+                .unwrap();
+            if raw.len() >= end + 4 + length {
+                break String::from_utf8(raw[end + 4..end + 4 + length].to_vec()).unwrap();
+            }
+        };
+
+        let events = [
+            r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"test-model","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"no_such_tool","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":1}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let mut sse = String::new();
+        for data in events {
+            let event: serde_json::Value = serde_json::from_str(data).unwrap();
+            let name = event["type"].as_str().unwrap();
+            sse.push_str(&format!("event: {name}\ndata: {data}\n\n"));
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{sse}",
+            sse.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        body
+    }
+
+    /// The bytes of one top-level array member, exactly as they were sent.
+    fn raw_member<'a>(body: &'a str, key: &str) -> &'a str {
+        let needle = format!("\"{key}\":[");
+        let start = body.find(&needle).expect("member is in the request") + needle.len() - 1;
+        let mut values =
+            serde_json::Deserializer::from_str(&body[start..]).into_iter::<serde_json::Value>();
+        values.next().unwrap().unwrap();
+        &body[start..start + values.byte_offset()]
+    }
+
+    /// #896: every planning turn resends the tools and the system prompt, and
+    /// Anthropic caches them only where a `cache_control` marker says so. Drive
+    /// the built provider through two turns and read what it sent.
+    #[tokio::test]
+    async fn anthropic_turns_mark_an_unchanged_prefix_for_caching() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            [
+                answer_one_anthropic_turn(&listener).await,
+                answer_one_anthropic_turn(&listener).await,
+            ]
+        });
+
+        let provider = build_provider(
+            ProviderConfig::Anthropic {
+                api_key: "test-key".to_string(),
+                model: "test-model".to_string(),
+                base_url: format!("http://{addr}"),
+            },
+            build_provider_http_client(Duration::from_secs(5), Duration::from_secs(5)).unwrap(),
+        )
+        .expect("the anthropic provider builds");
+        let planner = LlmPlanner::new(provider, Box::new(UnusedState), 2);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            planner.plan_intent("check disk usage"),
+        )
+        .await
+        .expect("planning never returned");
+        assert!(
+            matches!(outcome, Err(PlanningError::PlannerStuck)),
+            "expected both turns to be spent, got {outcome:?}"
+        );
+        let [first, second] = server.await.unwrap();
+
+        assert_eq!(raw_member(&first, "tools"), raw_member(&second, "tools"));
+        assert_eq!(raw_member(&first, "system"), raw_member(&second, "system"));
+
+        let ephemeral = serde_json::json!({"type": "ephemeral"});
+        for body in [&first, &second] {
+            let request: serde_json::Value = serde_json::from_str(body).unwrap();
+
+            let tools = request["tools"].as_array().unwrap();
+            let (last, rest) = tools.split_last().unwrap();
+            assert_eq!(last["cache_control"], ephemeral, "last tool");
+            assert!(rest.iter().all(|t| t.get("cache_control").is_none()));
+
+            let system = request["system"].as_array().unwrap();
+            assert_eq!(system.len(), 1);
+            assert_eq!(system[0]["cache_control"], ephemeral, "system prompt");
+
+            // The markers change nothing the model reads.
+            assert_eq!(system[0]["text"], build_system_prompt(None, None));
+            let sent: Vec<_> = tools
+                .iter()
+                .map(|t| (&t["name"], &t["description"], &t["input_schema"]))
+                .collect();
+            let built = planner.tool_defs();
+            assert_eq!(sent.len(), built.len());
+            for ((name, description, schema), tool) in sent.into_iter().zip(&built) {
+                assert_eq!(*name, tool.name);
+                assert_eq!(*description, tool.description);
+                assert_eq!(*schema, tool.input_schema);
+            }
+
+            // The third marker moves with the conversation: only the newest
+            // message carries it.
+            let messages = request["messages"].as_array().unwrap();
+            let marked: Vec<bool> = messages
+                .iter()
+                .flat_map(|m| m["content"].as_array().unwrap())
+                .map(|block| block.get("cache_control").is_some())
+                .collect();
+            assert_eq!(marked.iter().filter(|m| **m).count(), 1);
+            assert_eq!(marked.last(), Some(&true));
+        }
     }
 
     /// A model-chosen string carrying every class that rewrites a terminal: an
