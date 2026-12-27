@@ -84,9 +84,11 @@ InstallFlatpak = "High"     # require Admin in this org (default: Medium/Dev)
 # ─── [audit.forward] ─────────────────────────────────────────────────
 # Optional SIEM forwarding. Best-effort — never blocks daemon execution.
 # Phase 1 ships RFC 5424 syslog over UDP; CEF and NDJSON-over-TCP
-# arrive in follow-up PRs.
+# arrive in follow-up PRs. `host` is a loopback IP literal and a port:
+# the datagrams are clear text, so the daemon refuses to start on any
+# other address. See "Forwarding audit events to a remote collector".
 [audit.forward.syslog]
-host     = "siem.internal:514"
+host     = "127.0.0.1:514"
 facility = 1                 # 1 = user-level (default)
 enterprise_number = 32473    # IANA Private Enterprise Number for the SD-ID.
                               # Defaults to RFC 5612's documentation/test PEN
@@ -100,6 +102,50 @@ journald watermarks, and UDP syslog forwarding are operational signals and may
 be unavailable or lossy. PostgreSQL migrations run automatically at daemon
 startup; backup and restore requirements are documented in
 [`storage-cloud.md`](storage-cloud.md).
+
+## Forwarding audit events to a remote collector
+
+The daemon sends audit events as plain UDP datagrams, with no encryption and
+no authentication, so `[audit.forward.syslog] host` must be a loopback address
+(`127.0.0.0/8` or `[::1]`). Any other address is a startup error that names the
+sink. `host` takes an IP literal, so `localhost:514` is rejected too.
+
+To reach a remote SIEM or collector, run a relay or agent on the same host that
+listens on loopback and speaks TLS upstream. With rsyslog, install `rsyslog`
+and `rsyslog-openssl`, then add `/etc/rsyslog.d/30-sysknife-audit.conf`:
+
+```
+module(load="imudp")
+input(type="imudp" address="127.0.0.1" port="514" ruleset="sysknife-audit")
+
+ruleset(name="sysknife-audit") {
+    action(type="omfwd"
+           target="siem.internal" port="6514" protocol="tcp"
+           StreamDriver="ossl" StreamDriverMode="1"
+           StreamDriverAuthMode="x509/name"
+           StreamDriverPermittedPeers="siem.internal"
+           StreamDriver.CAFile="/etc/ssl/certs/siem-ca.pem"
+           TCP_Framing="octet-counted"
+           template="RSYSLOG_SyslogProtocol23Format"
+           queue.type="LinkedList" action.resumeRetryCount="-1")
+}
+```
+
+Replace `siem.internal` with your collector and `siem-ca.pem` with the CA that
+signed its certificate. `RSYSLOG_SyslogProtocol23Format` keeps the structured
+data (`[sysknife@... seq=... chain_hash=...]`); rsyslog's default forwarding
+format drops it. If your rsyslog configuration already loads `imudp`, leave out
+the `module` line. Then point SysKnife at the relay and restart both services:
+
+```toml
+[audit.forward.syslog]
+host = "127.0.0.1:514"
+```
+
+The loopback listener does not authenticate senders: any local user can send it
+a datagram. Check a suspicious record against the signed chain with
+`sysknife audit verify` and the transaction database. Events sent while the
+relay is stopped are lost.
 
 ## Environment variables
 

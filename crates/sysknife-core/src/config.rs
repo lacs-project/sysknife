@@ -215,13 +215,14 @@ pub struct AuditForwardSection {
 /// Example:
 /// ```toml
 /// [audit.forward.syslog]
-/// host = "siem.internal:514"
+/// host = "127.0.0.1:514"
 /// facility = 1            # 1 = user-level (default)
 /// enterprise_number = 99999  # your own IANA PEN; defaults to the doc/test PEN
 /// ```
 #[derive(Debug, Deserialize)]
 pub struct SyslogForwardSection {
-    /// Receiver address (`host:port`). Mandatory.
+    /// Receiver address (`ip:port`). Mandatory. The daemon refuses to start
+    /// unless the IP is a loopback address.
     pub host: String,
     /// Syslog facility number (default 1 = user-level messages).
     #[serde(default = "default_syslog_facility")]

@@ -152,16 +152,17 @@ caller's role and the operator's approval.
 
 Test: `crates/sysknife-brain/src/sanitize.rs::envelope_wraps_with_tool_name`.
 
-### Network connections are encrypted and verified, with one gap
+### Network connections are encrypted and verified
 
 Provider calls go over HTTPS through rustls, which verifies certificates and
 offers TLS 1.2 and 1.3 alone. A remote Postgres store below `sslmode=verify-ca`
-is refused (`crates/sysknife-daemon/src/pg_tls.rs`). The gap: audit
-forwarding sends RFC 5424 syslog over UDP in clear text, tracked in
-[#728](https://github.com/lacs-project/sysknife/issues/728).
+is refused (`crates/sysknife-daemon/src/pg_tls.rs`). Audit forwarding sends RFC
+5424 syslog over UDP in clear text, so the daemon refuses a sink that is not a
+loopback address; a local relay carries the events over TLS.
 
 Tests: `crates/sysknife-daemon/src/pg_tls.rs::a_remote_tcp_url_with_sslmode_disable_is_refused`,
-`crates/sysknife-daemon/src/pg_tls.rs::a_remote_tcp_url_with_sslmode_prefer_is_refused`.
+`crates/sysknife-daemon/src/pg_tls.rs::a_remote_tcp_url_with_sslmode_prefer_is_refused`,
+`crates/sysknife-daemon/src/main.rs::a_non_loopback_udp_sink_is_refused_and_named`.
 
 ### Releases trace back to their source (R6)
 
@@ -203,13 +204,12 @@ each.
 | CWE-1427 | Improper neutralization of input used for LLM prompting | The untrusted-output envelope, and the catalogue, role and approval checks after the model | `crates/sysknife-brain/src/sanitize.rs::envelope_wraps_with_tool_name`, `crates/sysknife-brain/src/action_name.rs::unknown_action_rejected` |
 | CWE-295 | Improper certificate validation | rustls defaults; `verify-ca` for remote Postgres | `crates/sysknife-daemon/src/pg_tls.rs::a_remote_tcp_url_without_sslmode_is_refused` |
 | CWE-798 | Use of hard-coded credentials | trufflehog on every pull request and push; GitHub push protection; `scripts/check_no_secrets.sh` in the opt-in pre-commit hook and over every tracked file in CI through `tests/release/no-secrets.test.sh` (`docs-and-hygiene` job) | `tests/release/no-secrets.test.sh` |
-| CWE-319 | Cleartext transmission of sensitive information | HTTPS to providers; audit forwarding is the open gap | [#728](https://github.com/lacs-project/sysknife/issues/728) |
+| CWE-319 | Cleartext transmission of sensitive information | HTTPS to providers; audit forwarding goes to loopback only | `crates/sysknife-daemon/src/main.rs::a_non_loopback_udp_sink_is_refused_and_named` |
 
 ## Known gaps
 
 The Known Limitations table in SECURITY.md lists what the design does not
-cover today. The open items from this review: clear-text audit forwarding
-([#728](https://github.com/lacs-project/sysknife/issues/728)), releases that do
+cover today. The open items from this review: releases that do
 not reproduce byte for byte
 ([#726](https://github.com/lacs-project/sysknife/issues/726)), and the planner's
 dependency boundary, which ADR 0001 states and no test enforces.
