@@ -141,6 +141,7 @@ if len(commands) != 1:
 # The scheduled audit must actually run and must not mask failures. Both the job
 # and the step that runs cargo audit can switch it off or make it non-blocking.
 audit_step = next(step for step in steps if step.get("run") == "cargo audit --deny yanked")
+checkout_step = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
 
 for scope, owner in (("job", cargo_job), ("step", audit_step)):
     if "if" in owner and not is_boolean(owner["if"], True):
@@ -155,10 +156,13 @@ for scope, owner in (("job", cargo_job), ("step", audit_step)):
 # lockfile while the step still exits 0: `shell: true {0}` runs `true` on the
 # script file, `working-directory` points it at another Cargo.lock, an `env` that
 # moves CARGO_HOME loads another audit.toml, and `needs` skips the job whenever
-# the job it needs is skipped. Allow only the keys this workflow uses.
+# the job it needs is skipped. On the checkout step, `with: ref:` or
+# `repository:` puts another revision's Cargo.lock in the workspace. Allow only
+# the keys this workflow uses.
 allowed_keys = {
     "step": ({"name", "run", "if", "continue-on-error"}, audit_step),
     "job": ({"runs-on", "timeout-minutes", "steps", "if", "continue-on-error"}, cargo_job),
+    "checkout step": ({"name", "uses"}, checkout_step),
 }
 for scope, (allowed, owner) in allowed_keys.items():
     extra = sorted(str(key) for key in owner if key not in allowed)
@@ -230,6 +234,7 @@ expect_green() {
 job='/^  cargo-audit:$/a\'
 step='/run: cargo audit --deny yanked$/a\'
 audit='/^      - name: Audit dependencies for known RustSec advisories$/i\'
+checkout='/uses: actions\/checkout@/a\'
 
 expect_red job-if-false "cargo-audit job must run unconditionally" "${job}    if: false"
 expect_red job-if-expression-false "cargo-audit job must run unconditionally" "${job}"'    if: ${{ false }}'
@@ -252,6 +257,9 @@ expect_red workflow-defaults-shell "cargo audit workflow sets defaults" '/^jobs:
 expect_red workflow-env "cargo audit workflow sets env" '/^jobs:$/i\env:\n  CARGO_HOME: docs'
 expect_red prior-step-writes-audit-toml "cargo-audit job must have no other run steps" "${audit}"'      - name: Prepare\n        run: mkdir -p .cargo && printf "[advisories]\\nignore = [\\\"RUSTSEC-2019-0009\\\"]\\n" > .cargo/audit.toml'
 expect_red prior-step-sets-cargo-home "cargo-audit job must have no other run steps" "${audit}"'      - name: Prepare\n        run: echo "CARGO_HOME=/tmp/elsewhere" >> "$GITHUB_ENV"'
+expect_red checkout-ref "cargo-audit checkout step sets with" "${checkout}        with:\n          ref: v0.1.0"
+expect_red checkout-repository "cargo-audit checkout step sets with" "${checkout}        with:\n          repository: octocat/Hello-World"
+expect_red checkout-env-input-ref "cargo-audit checkout step sets env" "${checkout}        env:\n          INPUT_REF: v0.1.0"
 
 # The ignore file lives beside the workflows, not in them, so this case runs
 # the contract on an unchanged workflow from a root that holds one.
@@ -269,7 +277,7 @@ expect_green job-if-true "${job}    if: true"
 expect_green job-if-expression-true "${job}"'    if: ${{ true }}'
 expect_green step-continue-false "${step}        continue-on-error: false"
 
-expected_cases=24
+expected_cases=27
 if [[ $cases -ne $expected_cases ]]; then
     echo "FAIL: ran $cases fixture cases, expected $expected_cases" >&2
     exit 1
