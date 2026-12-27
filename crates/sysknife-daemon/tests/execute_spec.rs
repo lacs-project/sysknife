@@ -650,3 +650,147 @@ async fn a_sigterm_ignoring_child_is_escalated_to_sigkill_within_the_grace() {
         "the timeout path must return promptly, took {elapsed:?}"
     );
 }
+
+/// Run `sh -c "<script>" sh <pid file>` through the buffered command path (no
+/// progress channel) with the given deadline. A script may write a pid to
+/// `$1`; it is returned if it did.
+async fn run_buffered(
+    script: &str,
+    deadline: Duration,
+) -> (
+    Result<sysknife_daemon::executor::ExecutionOutput, ExecutorError>,
+    Duration,
+    Option<i32>,
+) {
+    let dir = tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    let spec = ActionSpec {
+        action_name: "HeldPipeProbe",
+        mechanism: ActionMechanism::Command {
+            program: "sh",
+            args: vec![
+                "-c".to_string(),
+                script.to_string(),
+                "sh".to_string(),
+                pid_file.to_string_lossy().into_owned(),
+            ],
+        },
+        risk_level: RiskLevel::Low,
+        reboot_required: false,
+        rollback_available: false,
+    };
+    let started = std::time::Instant::now();
+    let result = execute_spec_with_options(&spec, Some(deadline), None).await;
+    let elapsed = started.elapsed();
+    let pid = std::fs::read_to_string(&pid_file)
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok());
+    (result, elapsed, pid)
+}
+
+/// Whether `pid` is still a running `sleep <secs>`. A pid that is gone, a
+/// zombie, or reused by another program counts as stopped: a zombie has
+/// stopped, and how soon it is reaped depends on the host's init, not on the
+/// executor. A survivor is SIGKILLed, so a failing assertion never leaks it.
+fn still_sleeping(pid: i32, secs: &str) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // The state is the first field after the parenthesised command name.
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next());
+    if matches!(state, None | Some("Z") | Some("X")) {
+        return false;
+    }
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let argv: Vec<&[u8]> = raw.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+    let running = argv == [b"sleep".as_slice(), secs.as_bytes()];
+    if running {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    running
+}
+
+/// How long the descendant holds the pipe. Longer than `HELD_PIPE_BOUND`, so
+/// a call that waits for the descendant cannot pass the time check.
+const HELD_PIPE_SECS: &str = "30";
+/// The one-second deadline, the five-second SIGTERM grace and the bounded
+/// reaps in the executor's cleanup, plus slack for a slow runner. The same
+/// bound the SIGTERM-escalation test above uses.
+const HELD_PIPE_BOUND: Duration = Duration::from_secs(20);
+
+/// The child exits at once, but a background descendant in its process group
+/// keeps the pipe open for longer than the deadline (#928). Reading the pipes
+/// after the wait, outside the deadline, returned `Ok` once the descendant
+/// closed the pipe, however long that took, and left it running. The deadline
+/// must cover the reads: the call ends near the one-second deadline, well
+/// before the descendant would close the pipe, and the descendant is stopped.
+///
+/// Either error the executor defines for a deadline that fired is accepted:
+/// the plain stopped-timeout, or `ActionNotStopped` when the group cannot be
+/// confirmed gone. The second is what a host whose init does not reap
+/// orphans reports, because the killed descendant lingers there as a zombie
+/// that still counts as a group member. Whether the descendant stopped is
+/// checked on its own, treating a zombie as stopped.
+async fn a_descendant_holding_a_pipe_cannot_outlast_the_deadline(redirect: &str) {
+    let script = format!("sleep {HELD_PIPE_SECS} {redirect} & echo $! > \"$1\"; exit 0");
+    let (result, elapsed, pid) = run_buffered(&script, Duration::from_secs(1)).await;
+    let pid = pid.expect("the shell must have recorded the descendant's pid");
+    let survived = still_sleeping(pid, HELD_PIPE_SECS);
+
+    assert!(
+        matches!(
+            &result,
+            Err(ExecutorError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut
+        ) || matches!(&result, Err(ExecutorError::ActionNotStopped { .. })),
+        "the held pipe must end in the action timeout, got: {result:?}"
+    );
+    assert!(
+        elapsed < HELD_PIPE_BOUND,
+        "the call waited for the descendant, took {elapsed:?}"
+    );
+    assert!(
+        !survived,
+        "the descendant holding the pipe outlived the timeout"
+    );
+}
+
+#[tokio::test]
+async fn a_descendant_holding_stdout_cannot_outlast_the_deadline() {
+    a_descendant_holding_a_pipe_cannot_outlast_the_deadline("2>/dev/null").await;
+}
+
+#[tokio::test]
+async fn a_descendant_holding_stderr_cannot_outlast_the_deadline() {
+    a_descendant_holding_a_pipe_cannot_outlast_the_deadline(">/dev/null").await;
+}
+
+/// A descendant that closes the pipe before the deadline is not cut short:
+/// what it wrote after the child exited is part of the output, and the
+/// child's exit status is the one reported.
+#[tokio::test]
+async fn a_descendant_closing_the_pipe_before_the_deadline_completes_the_output() {
+    let (result, _, _) = run_buffered(
+        "(sleep 1; echo late; echo late-err >&2) & echo early; exit 3",
+        Duration::from_secs(20),
+    )
+    .await;
+    let out = result.expect("a pipe closed before the deadline must not time out");
+    assert_eq!(out.stdout, "early\nlate\n");
+    assert_eq!(out.stderr, "late-err\n");
+    assert_eq!(out.exit_code, 3);
+}
+
+/// A timeout too large to add to the current time, which a huge
+/// `SYSKNIFE_ACTION_TIMEOUT_SECS` gives, is no practical deadline. It must not
+/// panic after the child has been spawned.
+#[tokio::test]
+async fn an_unrepresentable_deadline_does_not_panic() {
+    let (result, _, _) = run_buffered("echo done", Duration::MAX).await;
+    let out = result.expect("a quick command must finish under any deadline");
+    assert_eq!(out.stdout, "done\n");
+    assert_eq!(out.exit_code, 0);
+}
