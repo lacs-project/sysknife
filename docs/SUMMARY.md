@@ -43,6 +43,7 @@
 - [ADR 0002: Brain Provider Layer](adr/0002-brain-provider-layer.md)
 - [ADR 0003: IPC Wire Protocol](adr/0003-ipc-wire-protocol.md)
 - [ADR 0004: Per-distro Prompt Dispatch](adr/0004-per-distro-prompt-dispatch.md)
+- [ADR 0005: Confirm-or-revert](adr/0005-confirm-or-revert.md)
 
 # Contributing
 
