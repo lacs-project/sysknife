@@ -135,6 +135,9 @@ commands = [step.get("run", "") for step in steps if "run" in step]
 if commands.count("cargo audit --deny yanked") != 1:
     sys.exit("FAIL: workflow must run cargo audit --deny yanked exactly once")
 
+if len(commands) != 1:
+    sys.exit("FAIL: cargo-audit job must have no other run steps")
+
 # The scheduled audit must actually run and must not mask failures. Both the job
 # and the step that runs cargo audit can switch it off or make it non-blocking.
 audit_step = next(step for step in steps if step.get("run") == "cargo audit --deny yanked")
@@ -226,6 +229,7 @@ expect_green() {
 
 job='/^  cargo-audit:$/a\'
 step='/run: cargo audit --deny yanked$/a\'
+audit='/^      - name: Audit dependencies for known RustSec advisories$/i\'
 
 expect_red job-if-false "cargo-audit job must run unconditionally" "${job}    if: false"
 expect_red job-if-expression-false "cargo-audit job must run unconditionally" "${job}"'    if: ${{ false }}'
@@ -246,6 +250,8 @@ expect_red job-defaults-shell "cargo-audit job sets defaults" "${job}    default
 expect_red job-needs-skipped "cargo-audit job sets needs" "${job}    needs: other"
 expect_red workflow-defaults-shell "cargo audit workflow sets defaults" '/^jobs:$/i\defaults:\n  run:\n    shell: true {0}'
 expect_red workflow-env "cargo audit workflow sets env" '/^jobs:$/i\env:\n  CARGO_HOME: docs'
+expect_red prior-step-writes-audit-toml "cargo-audit job must have no other run steps" "${audit}"'      - name: Prepare\n        run: mkdir -p .cargo && printf "[advisories]\\nignore = [\\\"RUSTSEC-2019-0009\\\"]\\n" > .cargo/audit.toml'
+expect_red prior-step-sets-cargo-home "cargo-audit job must have no other run steps" "${audit}"'      - name: Prepare\n        run: echo "CARGO_HOME=/tmp/elsewhere" >> "$GITHUB_ENV"'
 
 # The ignore file lives beside the workflows, not in them, so this case runs
 # the contract on an unchanged workflow from a root that holds one.
@@ -263,7 +269,7 @@ expect_green job-if-true "${job}    if: true"
 expect_green job-if-expression-true "${job}"'    if: ${{ true }}'
 expect_green step-continue-false "${step}        continue-on-error: false"
 
-expected_cases=22
+expected_cases=24
 if [[ $cases -ne $expected_cases ]]; then
     echo "FAIL: ran $cases fixture cases, expected $expected_cases" >&2
     exit 1
