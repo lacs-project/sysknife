@@ -11,11 +11,10 @@
 //! ## Wire protocols
 //!
 //! Phase 1 ships **RFC 5424 syslog over UDP**, the de-facto on-host
-//! log-forwarding format. Direct ingestion works with Splunk, Elastic,
-//! IBM QRadar, and rsyslog; vendors that require a forwarder agent
-//! (Microsoft Sentinel via the Azure Monitor Agent on a Linux VM,
-//! Datadog/Chronicle via their own collectors) consume the same stream
-//! through that agent. CEF and NDJSON-over-TCP are designed-for in
+//! log-forwarding format. The datagrams are clear text, so the daemon accepts a
+//! loopback sink only: a relay or vendor agent on the same host (rsyslog, the
+//! Azure Monitor Agent, a Datadog or Chronicle collector) receives the stream
+//! and carries it to a remote SIEM over TLS. CEF and NDJSON-over-TCP are designed-for in
 //! [`AuditSinkSpec`] and arrive in follow-up PRs.
 //!
 //! ## Reliability vs durability

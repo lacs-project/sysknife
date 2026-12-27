@@ -416,7 +416,8 @@ fn start_checkpoint_anchoring(state: &DaemonState, database_path: &std::path::Pa
 
 /// Build the audit forwarder from `[audit.forward]` config. Returns `None` if
 /// no sinks are configured. Returns `Err` if a sink is enabled but its
-/// configuration is invalid (e.g. unparseable host).
+/// configuration is invalid (e.g. unparseable host, or a UDP sink that is not
+/// on loopback).
 fn build_forwarder(
     audit: Option<&sysknife_core::config::AuditSection>,
 ) -> Result<Option<AuditForwarder>, std::io::Error> {
@@ -441,6 +442,20 @@ fn build_forwarder(
             ),
         )
     })?;
+    // The datagrams are clear text and unauthenticated, so they must not leave
+    // the host. A local relay is what speaks TLS to a remote collector.
+    if !host.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "[audit.forward.syslog] refusing UDP sink {host}: it is not a loopback \
+                 address, and audit events would cross the network in clear text. Set \
+                 host = \"127.0.0.1:514\" and have a local relay such as rsyslog forward \
+                 over TLS; see docs/configuration.md, \"Forwarding audit events to a \
+                 remote collector\"."
+            ),
+        ));
+    }
     Ok(Some(audit_forward::spawn(AuditSinkSpec::SyslogUdp {
         host,
         facility: syslog.facility,
@@ -663,5 +678,46 @@ mod tests {
         let err = super::build_forwarder(Some(&audit))
             .expect_err("a zero PEN must stop the daemon building a forwarder");
         assert!(err.to_string().contains("enterprise_number"), "got: {err}");
+    }
+
+    fn syslog_config(host: &str) -> sysknife_core::config::AuditSection {
+        sysknife_core::config::AuditSection {
+            forward: Some(sysknife_core::config::AuditForwardSection {
+                syslog: Some(sysknife_core::config::SyslogForwardSection {
+                    host: host.to_string(),
+                    facility: 1,
+                    enterprise_number: sysknife_core::config::DOCUMENTATION_PEN,
+                }),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The datagrams are clear text and unauthenticated, so a sink that would
+    /// put them on the network is a startup error (#728).
+    #[tokio::test]
+    async fn a_non_loopback_udp_sink_is_refused_and_named() {
+        for host in [
+            "192.0.2.10:514",
+            "10.0.0.5:514",
+            "0.0.0.0:514",
+            "[2001:db8::5]:514",
+            "[::]:514",
+        ] {
+            let err = super::build_forwarder(Some(&syslog_config(host)))
+                .expect_err(&format!("{host} must be refused"));
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains(host), "names the sink: {err}");
+            assert!(err.to_string().contains("loopback"), "says why: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loopback_udp_sink_is_accepted() {
+        for host in ["127.0.0.1:514", "127.8.9.10:514", "[::1]:514"] {
+            let forwarder = super::build_forwarder(Some(&syslog_config(host)))
+                .unwrap_or_else(|e| panic!("{host} must be accepted: {e}"));
+            assert!(forwarder.is_some(), "{host} must start a forwarder");
+        }
     }
 }

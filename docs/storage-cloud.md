@@ -123,7 +123,8 @@ not silently permit forged history.
   it and skips that watermark. Failures produce a warning at most once per
   daemon process; the committed transaction remains successful.
 - UDP syslog forwarding can lose, reorder, or duplicate messages. Treat it as
-  alerting telemetry, not a durable copy.
+  alerting telemetry, not a durable copy. The daemon sends to a loopback relay
+  only; see [configuration.md](configuration.md#forwarding-audit-events-to-a-remote-collector).
 
 Define retention, deletion authorization, backup encryption, restore testing,
 and SIEM ingestion before production use. Monitor daemon startup failures,
