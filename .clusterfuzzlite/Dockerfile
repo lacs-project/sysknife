@@ -4,7 +4,7 @@
 #
 # Pinned by digest like the root Dockerfile: the tag alone can move. The base
 # image carries `cargo fuzz` and a nightly Rust toolchain.
-FROM gcr.io/oss-fuzz-base/base-builder-rust:v1@sha256:541705229a909aa61d989856bd20f69229b593ab1d8cf298dddb02e1f7a8ba13
+FROM gcr.io/oss-fuzz-base/base-builder-rust:v1@sha256:a7dbc7e68e33c4cc6b5fb4457cfbd0403fa9817306903e4fb1e15fed5bf3cf93
 
 # The base image's nightly (2025-09-05, rustc 1.91) is older than sqlx 0.9
 # accepts (rustc 1.94). Install a dated nightly and select it. Raise the date when
